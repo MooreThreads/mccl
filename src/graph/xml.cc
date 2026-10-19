@@ -26,6 +26,27 @@
 // Arbitrarily large number for constructing virtual topology string
 #define MCCL_MAX_XML_DEPTH 1024
 
+// MTLink slot count per MUSA compute capability (major*10+minor).
+// Exact-match lookup; unknown architectures get 0 (detection disabled)
+// with a WARN so they get registered here. Table order is irrelevant: to
+// support a future SM arch, just add a row anywhere.
+struct MtLinkSlotsEntry {
+  int smArch;
+  int maxMtLinks;
+};
+static const struct MtLinkSlotsEntry mtLinkSlotsTable[] = {
+  { 31, 14 },
+  { 32, 24 },  // S6000 (MT3 link)
+};
+
+static int mcclTopoMaxMtLinks(int sm) {
+  for (unsigned i = 0; i < sizeof(mtLinkSlotsTable)/sizeof(mtLinkSlotsTable[0]); ++i) {
+    if (sm == mtLinkSlotsTable[i].smArch) return mtLinkSlotsTable[i].maxMtLinks;
+  }
+  WARN("Unknown MUSA compute capability %d for MTLink detection; add it to mtLinkSlotsTable", sm);
+  return 0;
+}
+
 /*******************/
 /* XML File Parser */
 /*******************/
@@ -356,8 +377,11 @@ mcclResult_t mcclTopoXmlLoadNet(FILE* file, struct mcclXml* xml, struct mcclXmlN
 }
 
 mcclResult_t mcclTopoXmlLoadNic(FILE* file, struct mcclXml* xml, struct mcclXmlNode* head) {
-  struct xmlHandler handlers[] = { { "net", mcclTopoXmlLoadNet } };
-  MCCLCHECK(xmlLoadSub(file, xml, head, handlers, 1));
+  struct xmlHandler handlers[] = {
+    { "net", mcclTopoXmlLoadNet },
+    { "gin", mcclTopoXmlLoadNet }
+  };
+  MCCLCHECK(xmlLoadSub(file, xml, head, handlers, 2));
   return mcclSuccess;
 }
 
@@ -772,7 +796,8 @@ mcclResult_t mcclTopoGetXmlFromGpu(struct mcclXmlNode* pciNode, mtmlDevice_t mtm
   MCCLCHECK(xmlGetSub(gpuNode, "mtlink", &mtlNode));
   if (mtlNode == NULL) {
     // MTML MTLink detection
-    int maxMtLinks = (sm < 60) ? 14 : (sm < 70) ? 4 : (sm < 80) ? 6 : (sm < 90) ? 12 : 18;
+    int maxMtLinks = mcclTopoMaxMtLinks(sm);
+    INFO(MCCL_GRAPH, "Scanning %d MTLink slots for MUSA compute capability %d", maxMtLinks, sm);
 
     if (maxMtLinks > 0 && mtmlDev == NULL) {
       INFO(MCCL_GRAPH, "No MTML device handle. Skipping mtlink detection.");
@@ -914,8 +939,10 @@ mcclResult_t mcclTopoGetSubsystem(const char* sysPath, char* subSys) {
   return mcclSuccess;
 }
 
-mcclResult_t mcclTopoFillNet(struct mcclXml* xml, const char* pciPath, const char* netName, struct mcclXmlNode** netNode, struct mcclXmlNode* forceParent) {
-  MCCLCHECK(xmlFindTagKv(xml, "net", netNode, "name", netName));
+mcclResult_t mcclTopoFillNetType(struct mcclXml* xml, const char* type, const char* pciPath,
+                                const char* netName, struct mcclXmlNode** netNode,
+                                struct mcclXmlNode* forceParent) {
+  MCCLCHECK(xmlFindTagKv(xml, type, netNode, "name", netName));
 
   if (*netNode != NULL) return mcclSuccess;
 
@@ -956,9 +983,14 @@ mcclResult_t mcclTopoFillNet(struct mcclXml* xml, const char* pciPath, const cha
 
   // We know that this net does not exist yet (we searched for it at the
   // beginning of this function), so we can add it.
-  MCCLCHECK(xmlAddNode(xml, nicNode, "net", netNode));
+  MCCLCHECK(xmlAddNode(xml, nicNode, type, netNode));
   MCCLCHECK(xmlSetAttr(*netNode, "name", netName));
   return mcclSuccess;
+}
+
+mcclResult_t mcclTopoFillNet(struct mcclXml* xml, const char* pciPath, const char* netName,
+                            struct mcclXmlNode** netNode, struct mcclXmlNode* forceParent) {
+  return mcclTopoFillNetType(xml, "net", pciPath, netName, netNode, forceParent);
 }
 
 mcclResult_t mcclTopoTrimXmlRec(struct mcclXmlNode* node, int* keep) {
@@ -980,7 +1012,9 @@ mcclResult_t mcclTopoTrimXmlRec(struct mcclXmlNode* node, int* keep) {
     }
     // Remove node if it has no children and no keep attribute
     if (*keep == 0 && // Trim PCI switches, CPUs with no used GPU/NIC under them, or pruned NICs
-        (strcmp(node->name, "pci") == 0 || strcmp(node->name, "cpu") == 0 || strcmp(node->name, "nic") == 0 || strcmp(node->name, "net") == 0)) {
+        (strcmp(node->name, "pci") == 0 || strcmp(node->name, "cpu") == 0 ||
+         strcmp(node->name, "nic") == 0 || strcmp(node->name, "net") == 0 ||
+         strcmp(node->name, "gin") == 0)) {
 #ifdef ENABLE_TRACE
       const char* name;
       const char* busid;
@@ -1045,7 +1079,10 @@ mcclResult_t mcclTopoXmlGraphLoadGraphs(FILE* file, struct mcclXml* xmlGraph, st
 mcclResult_t mcclTopoGetXmlGraphFromFile(const char* xmlGraphFile, struct mcclXml* xml) {
   FILE* file = fopen(xmlGraphFile, "r");
   if (file == NULL) {
-    WARN("Could not open XML graph file %s : %s", xmlGraphFile, strerror(errno));
+    int openErrno = errno;
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_FILESYSTEM,
+                     "XML graph open failed path=%s errno=%d error=%s",
+                     xmlGraphFile, openErrno, strerror(openErrno));
     return mcclSystemError;
   }
   struct xmlHandler handlers[] = { { "graphs", mcclTopoXmlGraphLoadGraphs } };

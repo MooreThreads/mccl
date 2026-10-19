@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <cctype>
+#include <limits>
 #include <mutex>
 #include <pwd.h>
 #include <string>
@@ -90,6 +91,36 @@ void mcclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, int6
   mcclLoadParam(env, deftVal, uninitialized, cache, noCache, nullptr);
 }
 
+static bool parseParamValue(const char* str, int64_t* value) {
+  char* end = nullptr;
+  errno = 0;
+  const long long parsed = strtoll(str, &end, 0);
+  if (errno || end == str) return false;
+
+  while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+
+  int64_t multiplier = 1;
+  if (end && *end) {
+    switch (std::tolower(static_cast<unsigned char>(*end))) {
+      case 'k': multiplier = 1LL << 10; break;
+      case 'm': multiplier = 1LL << 20; break;
+      case 'g': multiplier = 1LL << 30; break;
+      case 't': multiplier = 1LL << 40; break;
+      default: return false;
+    }
+    ++end;
+    if (*end == 'b' || *end == 'B') ++end;
+    while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0') return false;
+  }
+
+  const int64_t maxValue = std::numeric_limits<int64_t>::max();
+  const int64_t minValue = std::numeric_limits<int64_t>::min();
+  if (parsed > maxValue / multiplier || parsed < minValue / multiplier) return false;
+  *value = static_cast<int64_t>(parsed) * multiplier;
+  return true;
+}
+
 void mcclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, int64_t* cache, int8_t* noCache, int8_t* source) {
   if (cache == nullptr) {
     WARN("PARAM: cache pointer is NULL for key \"%s\".", env ? env : "(null)");
@@ -106,11 +137,7 @@ void mcclLoadParam(char const* env, int64_t deftVal, int64_t uninitialized, int6
     int64_t value = deftVal;
     int8_t valueSource = MCCL_PARAM_VALUE_SOURCE_DEFAULT;
     if (str && strlen(str) > 0) {
-      char* end = nullptr;
-      errno = 0;
-      value = strtoll(str, &end, 0);
-      while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
-      if (errno || end == str || (end && *end != '\0')) {
+      if (!parseParamValue(str, &value)) {
         value = deftVal;
         INFO(MCCL_ALL,"Invalid value %s for %s, using default %lld.", str, env, (long long)deftVal);
       } else {

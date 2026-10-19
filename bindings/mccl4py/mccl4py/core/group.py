@@ -16,7 +16,7 @@ efficient batching and overlapping of communication operations. Group calls allo
 multiple collective operations to be launched together with better performance and
 the ability to simulate operations for performance analysis.
 
-See more details at: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/usage/groups.html
+See more details at: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/usage/groups.zh-CN
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ def group_start() -> None:
     performance by allowing MCCL to optimize the operation sequence.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/group.html#mcclgroupstart
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/group.zh-CN#mcclgroupstart
     """
     return _mccl_bindings.group_start()
 
@@ -95,7 +95,7 @@ def group_end() -> None:
     This must be called to actually perform the batched operations.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/group.html#mcclgroupend
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/group.zh-CN#mcclgroupend
     """
     return _mccl_bindings.group_end()
 
@@ -111,7 +111,7 @@ def group_simulate_end(sim_info: GroupSimInfo | None) -> None:
         - sim_info (GroupSimInfo, optional): Simulation info object to store estimated time, or None.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/group.html#mcclgroupsimulateend
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/group.zh-CN
     """
     if sim_info is None:
         return _mccl_bindings.group_simulate_end(None)
@@ -127,7 +127,7 @@ def group() -> Generator[None, None, None]:
     This ensures proper cleanup even if an exception occurs.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/usage/groups.html
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/usage/groups.zh-CN
     """
     group_start()
     try:

@@ -269,6 +269,17 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
   out("-1};\n")
   out("\n")
 
+  # Specialized unregistered-P2P kernel: deeper unroll is profitable on mp32
+  # SIMPLE copies, while registered/LL/Scatter plans keep the generic kernel.
+  has_p2p_copy8 = ("SendRecv", None, None, None, None) in primary_funcs
+  if has_p2p_copy8:
+    out("__global__ void mcclDevKernel_P2pCopy8(mcclDevKernelArgs4K const);\n")
+    out("__global__ void mcclDevKernel_P2pGather6(mcclDevKernelArgs4K const);\n")
+    out("extern void* const mcclDevKernelP2pCopy8 = (void*)mcclDevKernel_P2pCopy8;\n")
+    out("extern void* const mcclDevKernelP2pGather6 = (void*)mcclDevKernel_P2pGather6;\n")
+  else:
+    out("extern void* const mcclDevKernelP2pCopy8 = nullptr;\n")
+    out("extern void* const mcclDevKernelP2pGather6 = nullptr;\n")
   # Forward declarations of kernels.
   for kfn in kernel_funcs:
     musart, _ = required_musa(*kfn)
@@ -282,7 +293,7 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
   out("\n")
 
   # List of all kernel function pointers.
-  out("extern int const mcclDevKernelCount = %d;\n" % len(kernel_funcs))
+  out("extern int const mcclDevKernelCount = %d;\n" % (len(kernel_funcs)+2*int(has_p2p_copy8)))
   out("void* mcclDevKernelList[] = {\n")
   index = 0
   for kfn in kernel_funcs:
@@ -292,6 +303,7 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
     out("/*%4d*/ (void*)%s,\n" % (index, sym));
     if musart != 0: out("#else\n" "/*%4d*/ nullptr,\n" "#endif\n" % index)
     index += 1
+  if has_p2p_copy8: out("(void*)mcclDevKernel_P2pCopy8,\n(void*)mcclDevKernel_P2pGather6,\n")
   out("nullptr};\n")
   out("\n")
 
@@ -300,6 +312,7 @@ with open(os.path.join(gensrc, "host_table.cc"), "w") as f:
     musart,_ = required_musa(*kfn)
     sym = paste("_", "mcclDevKernel", *kfn)
     out("  %7d, /*%4d %s*/\n" % (musart or 0, index, sym));
+  if has_p2p_copy8: out("0,\n0,\n")
   out("};\n")
   out("\n")
 
@@ -351,6 +364,7 @@ name_to_kernels = partition_by_name(kfn for kfn in kernel_funcs if kfn[0]!="Gene
 files = ""
 for name in sorted(name_to_funcs.keys()):
     files += name + ";"
+if has_p2p_copy8: files += "p2p_copy8.cu;p2p_gather6.cu;"
 files += "device_table.cu;"
 files += "host_table.cc"
 
@@ -362,6 +376,7 @@ if os.environ.get("MCCL_USE_CMAKE", "0") == "1":
 with open(os.path.join(gensrc, "rules.mk"), "w") as f:
   out = f.write
   impl_names = sorted(name_to_funcs.keys())
+  if has_p2p_copy8: impl_names.extend(["p2p_copy8.cu", "p2p_gather6.cu"])
   names = impl_names + ["device_table.cu"]
   out("LIB_OBJS_GEN = $(patsubst %,$(OBJDIR)/genobj/%.o,{names})\n"
       .format(names=" ".join(names)))
@@ -381,7 +396,7 @@ with open(os.path.join(gensrc, "rules.mk"), "w") as f:
   # For each <coll>_<op>_<ty>.cu compile to a .cu.o file. Notice the dependencies
   # come from the suffix-erased file (e.g. 'gensrc/all_reduce.cu')
   for name in impl_names:
-    coll = name_to_funcs[name][0]
+    coll = "SendRecv" if name in ("p2p_copy8.cu", "p2p_gather6.cu") else name_to_funcs[name][0]
     out(
       "$(OBJDIR)/genobj/{name}.o: $(OBJDIR)/gensrc $(OBJDIR)/genobj/{lower_coll}.cu.d\n"
       "\t" "$(call COMPILE,$@,$(OBJDIR)/gensrc/{name})\n"
@@ -468,3 +483,18 @@ for name in name_to_funcs.keys():
       )
       if (musart, arch) != (0, 0):
         out("#endif\n")
+if has_p2p_copy8:
+  with open(os.path.join(gensrc, "p2p_copy8.cu"), "w") as f:
+    out = f.write
+    out('#include "common.h"\n#include "sendrecv.h"\n')
+    copy8_id = primary_to_index[("SendRecv", None, None, None, None)]
+    out("__global__ __launch_bounds__(MCCL_MAX_NTHREADS) void mcclDevKernel_P2pCopy8(mcclDevKernelArgs4K MCCL_GRID_CONSTANT const args4K) {\n")
+    out("#if __MUSA_ARCH__ == 320\n  constexpr int copyUnroll = 8;\n#else\n  constexpr int copyUnroll = 4;\n#endif\n")
+    out("  mcclKernelMain<%d, RunWorkBatchP2p<int8_t, FuncCopy<int8_t>, copyUnroll>>(args4K);\n}\n" % copy8_id)
+
+if has_p2p_copy8:
+  with open(os.path.join(gensrc, "p2p_gather6.cu"), "w") as f:
+    f.write('#include "common.h"\n#include "sendrecv.h"\n')
+    f.write("__global__ __launch_bounds__(MCCL_MAX_NTHREADS) void mcclDevKernel_P2pGather6(mcclDevKernelArgs4K MCCL_GRID_CONSTANT const args4K) {\n")
+    f.write("#if __MUSA_ARCH__ == 320\n  constexpr int gatherUnroll = 6;\n#else\n  constexpr int gatherUnroll = 4;\n#endif\n")
+    f.write("  mcclKernelMain<%d, RunWorkBatchP2p<int8_t, FuncCopy<int8_t>, gatherUnroll>>(args4K);\n}\n" % copy8_id)

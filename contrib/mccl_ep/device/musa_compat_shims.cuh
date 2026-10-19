@@ -31,15 +31,25 @@
 // These shims automatically disable when the native implementations are available.
 // ============================================================================
 
+#if __has_include(<musa/mtx>)
+#include <musa/mtx>
+#else
 #include <musa/ptx>
+#endif
 #include <musa/barrier>
+
+namespace mccl_ep { namespace mtx {
+
+#if __has_include(<musa/mtx>)
+using namespace musa::mtx;
+#else
+using namespace musa::ptx;
+#endif
 
 // Only provide shims for MUSA versions that need them
 #if !defined(__MUSACC_VER_MAJOR__) || (__MUSACC_VER_MAJOR__ < 13) || \
   ((__MUSACC_VER_MAJOR__ == 13) &&                                   \
    (!defined(__MUSACC_VER_MINOR__) || (__MUSACC_VER_MINOR__ < 1)))
-
-namespace musa { namespace ptx {
 
   __device__ __forceinline__ int mccl_ep_tme_barrier_id(uint64_t* mbar_ptr) {
     auto smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
@@ -61,7 +71,7 @@ namespace musa { namespace ptx {
   // Elects a single thread from active threads in a warp.
   // Some toolkit versions expose the instruction but do not provide this C++ API.
   //
-  // Usage: if (musa::ptx::elect_sync(mask)) { /* leader code */ }
+  // Usage: if (mccl_ep::mtx::elect_sync(mask)) { /* leader code */ }
   //
   // MUSA inline instruction: elect.sync
   // ============================================================================
@@ -187,6 +197,6 @@ namespace musa { namespace ptx {
     __musa_tme_store_read_wait();
   }
 
-}} // namespace musa::ptx
-
 #endif // MUSA < 13
+
+}}

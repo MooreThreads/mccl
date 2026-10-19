@@ -76,6 +76,10 @@ mcclResult_t  mcclMemAlloc(void **ptr, size_t size) {
     {
       MUresult err = MUPFN(muMemAddressReserve((MUdeviceptr*)ptr, handleSize, memGran, 0, 0));
       if (err != MUSA_SUCCESS) {
+        INFO(MCCL_ALLOC,
+             "mcclMemAlloc: muMemAddressReserve failed; devmem VMM unusable for this request "
+             "(size=%zu handleSize=%zu gran=%zu handleTypes=0x%x err=%d), falling back to musaMalloc",
+             size, handleSize, memGran, (unsigned)requestedHandleTypes, (int)err);
         MUPFN(muMemRelease(handle));
         goto fallback;
       }
@@ -84,6 +88,10 @@ mcclResult_t  mcclMemAlloc(void **ptr, size_t size) {
     {
       MUresult err = MUPFN(muMemMap((MUdeviceptr)*ptr, handleSize, 0, handle, 0));
       if (err != MUSA_SUCCESS) {
+        INFO(MCCL_ALLOC,
+             "mcclMemAlloc: muMemMap failed; devmem VMM unusable for this request "
+             "(size=%zu handleSize=%zu gran=%zu handleTypes=0x%x err=%d), falling back to musaMalloc",
+             size, handleSize, memGran, (unsigned)requestedHandleTypes, (int)err);
         MUPFN(muMemAddressFree((MUdeviceptr)*ptr, handleSize));
         MUPFN(muMemRelease(handle));
         *ptr = nullptr;

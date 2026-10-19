@@ -157,6 +157,7 @@ struct mcclProxySubArgs {
   uint64_t done;
   uint64_t end;
   int regBufferReady;
+  uint8_t /*mcclFunc_t*/ collAPI; // Keep the API tag for each merged sub-operation.
   void* requests[MCCL_STEPS];
 
   // Profiler plugin
@@ -218,12 +219,22 @@ struct mcclProxyArgs {
 // Otherwise we'd be unable to post half of them to free new elements. Each
 // p2p work contains a send and recv proxy op hence the 2x before it.
 #define MAX_OPS_PER_PEER (2*MAXCHANNELS*2*MCCL_MAX_DEV_WORK_P2P_PER_BATCH)
+#define MCCL_PROXY_CONNECTION_ERROR_CAPACITY 1024
 
 struct mcclProxyOpsPool {
   struct mcclProxyOp ops[MAX_OPS_PER_PEER*MCCL_MAX_LOCAL_RANKS];
   volatile int nextOps;
   volatile int nextOpsEnd;
   volatile int freeOps[MCCL_MAX_LOCAL_RANKS];
+  // Fatal progress errors are published by physical proxy connection.  The
+  // client compares the opaque connection token with the connectors referenced
+  // by its communicator, so split communicators sharing that connection see
+  // the error while unrelated connections remain healthy.
+  struct {
+    uintptr_t connection;
+    mcclResult_t result;
+  } connectionErrors[MCCL_PROXY_CONNECTION_ERROR_CAPACITY];
+  volatile int connectionErrorCount;
   pthread_mutex_t mutex;
   pthread_cond_t cond;
 };
@@ -340,6 +351,9 @@ struct mcclProxyState {
   struct mcclGinState* ginState;
 
   uint32_t* abortFlag;
+  // Host-mapped allocation shared with device code. The proxy progress thread
+  // may publish a fatal transport error here so a blocked kernel can exit.
+  uint32_t* abortFlagDev;
   bool directMode;
   // Service threads
   pthread_t thread;
@@ -368,6 +382,7 @@ struct mcclProxyState {
 
   // Profiler plugin
   void* profilerContext;
+  uint64_t ebpfCommHash;
 
   // Queue of expected responses from the proxy
   struct mcclExpectedProxyResponse* expectedResponses;
@@ -385,6 +400,8 @@ enum proxyConnectState {
 struct mcclProxyConnection {
   int send, transport, shared;
   int tpLocalRank, sameProcess;
+  mcclResult_t asyncResult;
+  int errorPublished;
   struct mcclSocket* sock;
   struct mcclTransportComm* tcomm;
   struct mcclProxyArgs *proxyAppend;
@@ -410,6 +427,7 @@ mcclResult_t mcclProxyStart(struct mcclComm* comm);
 mcclResult_t mcclProxyInit(struct mcclComm* comm, struct mcclSocket* sock, union mcclSocketAddress* peerAddresses, uint64_t *peerAddressesUDS);
 mcclResult_t mcclProxyCreate(struct mcclComm* comm);
 mcclResult_t mcclProxyConnect(struct mcclComm* comm, int transport, int send, int proxyRank, struct mcclProxyConnector* proxyConn);
+mcclResult_t mcclProxyGetAsyncError(struct mcclComm* comm, mcclResult_t* asyncError);
 
 // NB: mcclProxyMsgTypeStr[] in proxy.cc needs to match
 enum mcclProxyMsgType {

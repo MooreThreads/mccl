@@ -166,7 +166,9 @@ mcclResult_t mcclCallocDebug(T** ptr, size_t nelem, const char *filefunc, int li
   if (nelem > 0) {
     T* p = (T*)malloc(nelem*mcclSizeOfT<T>());
     if (p == NULL) {
-      WARN("Failed to malloc %ld bytes", nelem*mcclSizeOfT<T>());
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_MEMORY,
+                       "host allocation failed bytes=%zu elements=%zu element_size=%zu caller=%s:%d",
+                       nelem*mcclSizeOfT<T>(), nelem, mcclSizeOfT<T>(), filefunc, line);
       return mcclSystemError;
     }
     //INFO(MCCL_ALLOC, "%s:%d malloc Size %ld pointer %p", filefunc, line, nelem*mcclSizeOfT<T>(), p);
@@ -187,7 +189,9 @@ mcclResult_t mcclRealloc(T** ptr, size_t oldNelem, size_t nelem) {
 
   T* p = (T*)malloc(nelem*mcclSizeOfT<T>());
   if (p == NULL) {
-    WARN("Failed to malloc %ld bytes", nelem*mcclSizeOfT<T>());
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_MEMORY,
+                     "host reallocation failed old_elements=%zu new_elements=%zu old_bytes=%zu new_bytes=%zu",
+                     oldNelem, nelem, oldNelem*mcclSizeOfT<T>(), nelem*mcclSizeOfT<T>());
     return mcclSystemError;
   }
   if (oldp && oldNelem) memcpy(p, oldp, oldNelem * mcclSizeOfT<T>());

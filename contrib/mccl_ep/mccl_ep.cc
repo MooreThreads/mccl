@@ -19,6 +19,7 @@
 #include <sys/types.h>
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -30,9 +31,8 @@
 #include <vector>
 #include <musa.h>
 #include <mccl.h>
-// build/include can lag the libmccl.so ABI. Include the source core header
-// first so mcclDevCommRequirements matches mcclDevCommCreate's runtime checks.
-#include "../../src/include/mccl_device/core.h"
+// MCCL_ROOT/include and MCCL_ROOT/lib must come from the same MCCL package.
+#include <mccl_device/core.h>
 #include <mccl_device.h>
 #include "include/common.hpp"
 #include "include/mccl_ep.h"

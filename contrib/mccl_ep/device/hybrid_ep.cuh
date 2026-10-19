@@ -19,7 +19,6 @@
 #include "hybridep_configs.cuh"
 #include <assert.h>
 #include <musa_bf16.h>
-#include <musa/ptx>
 #include <mccl.h>
 #include "mccl_device.h"
 #include "musa_compat_shims.cuh" // Compatibility shims for MUSA 12.x
@@ -1103,7 +1102,7 @@ __forceinline__ __device__ void G2S_warp_group_device_function(const int local_r
   uint32_t consumer_parity = 1;
   int tokens_produced = 0;
 
-  if(musa::ptx::elect_sync(~0)){
+  if(mccl_ep::mtx::elect_sync(~0)){
     int chunk_iter = 0;
     for(int i = blockIdx.x; i < num_of_chunks_per_rank; i += NUM_OF_BLOCKS){
       if ((chunk_iter++ % NUM_PIPELINES) != pipeline_rank) continue;
@@ -1172,7 +1171,7 @@ __forceinline__ __device__ void G2S_warp_group_device_function(const int local_r
             bool token_needed_by_this_node = *(reinterpret_cast<bool*>(&rdma_to_attn_map_data) + n);
             if (token_needed_by_this_node){
               if (tokens_produced >= STAGES_PER_PIPELINE){
-                while(!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_intra_node_mbarrier_consumer(pipeline_rank, stage), consumer_parity)){}
+                while(!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_intra_node_mbarrier_consumer(pipeline_rank, stage), consumer_parity)){}
               }
               uint32_t total_tx_size = 0;
               size_t token_bytes = HIDDEN_DIM * sizeof(TOKEN_DATA_TYPE);
@@ -1181,16 +1180,16 @@ __forceinline__ __device__ void G2S_warp_group_device_function(const int local_r
 
               if (use_packed_layout) {
                 const uint8_t* packed_entry = packed_base + packed_dense_idx * mr_info->bytes_per_entry;
-                musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                         musa::ptx::space_global,
+                mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                         mccl_ep::mtx::space_global,
                                          smem_buffer_ptr->get_token_buffer(pipeline_rank, stage),
                                          reinterpret_cast<const void*>(packed_entry),
                                          (uint32_t)token_bytes,
                                          smem_buffer_ptr->get_intra_node_mbarrier_producer(pipeline_rank, stage));
                 total_tx_size += (uint32_t)token_bytes;
                 if constexpr(FORWARD_DISPATCH) {
-                  musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                           musa::ptx::space_global,
+                  mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                           mccl_ep::mtx::space_global,
                                            reinterpret_cast<void*>(smem_buffer_ptr->get_prob_buffer(pipeline_rank, stage)),
                                            reinterpret_cast<const void*>(packed_entry + token_bytes),
                                            (uint32_t)prob_bytes,
@@ -1199,8 +1198,8 @@ __forceinline__ __device__ void G2S_warp_group_device_function(const int local_r
                 }
                 if constexpr(std::is_same<TOKEN_DATA_TYPE, uint8_t>::value) {
                   size_t sf_offset_in_entry = token_bytes + (FORWARD_DISPATCH ? prob_bytes : 0);
-                  musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                           musa::ptx::space_global,
+                  mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                           mccl_ep::mtx::space_global,
                                            reinterpret_cast<void*>(smem_buffer_ptr->get_sf_buffer(pipeline_rank, stage)),
                                            reinterpret_cast<const void*>(packed_entry + sf_offset_in_entry),
                                            (uint32_t)sf_bytes,
@@ -1209,8 +1208,8 @@ __forceinline__ __device__ void G2S_warp_group_device_function(const int local_r
                 }
                 packed_dense_idx++;
               } else {
-                musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                         musa::ptx::space_global,
+                mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                         mccl_ep::mtx::space_global,
                                          smem_buffer_ptr->get_token_buffer(pipeline_rank, stage),
                                          reinterpret_cast<const void*>(token_load_base_addr + (current_token_id * HIDDEN_DIM)),
                                          (uint32_t)token_bytes,
@@ -1220,8 +1219,8 @@ __forceinline__ __device__ void G2S_warp_group_device_function(const int local_r
                   const float* prob_load_token_addr = prob_load_base_addr +
                       (current_token_id * (experts_per_rank * num_of_ranks_per_node * NUM_LSA_TEAMS)) +
                       (node_rank * (experts_per_rank * num_of_ranks_per_node));
-                  musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                           musa::ptx::space_global,
+                  mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                           mccl_ep::mtx::space_global,
                                            reinterpret_cast<void*>(smem_buffer_ptr->get_prob_buffer(pipeline_rank, stage)),
                                            reinterpret_cast<const void*>(prob_load_token_addr),
                                            (uint32_t)prob_bytes,
@@ -1229,8 +1228,8 @@ __forceinline__ __device__ void G2S_warp_group_device_function(const int local_r
                   total_tx_size += (uint32_t)prob_bytes;
                 }
                 if constexpr(std::is_same<TOKEN_DATA_TYPE, uint8_t>::value) {
-                  musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                           musa::ptx::space_global,
+                  mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                           mccl_ep::mtx::space_global,
                                            reinterpret_cast<void*>(smem_buffer_ptr->get_sf_buffer(pipeline_rank, stage)),
                                            reinterpret_cast<const void*>(scaling_factor_load_base_addr + (current_token_id * (HIDDEN_DIM / 128))),
                                            (uint32_t)sf_bytes,
@@ -1239,9 +1238,9 @@ __forceinline__ __device__ void G2S_warp_group_device_function(const int local_r
                 }
               }
 
-              musa::ptx::mbarrier_arrive_expect_tx(musa::ptx::sem_release,
-                                                   musa::ptx::scope_cta,
-                                                   musa::ptx::space_shared,
+              mccl_ep::mtx::mbarrier_arrive_expect_tx(mccl_ep::mtx::sem_release,
+                                                   mccl_ep::mtx::scope_cta,
+                                                   mccl_ep::mtx::space_shared,
                                                    smem_buffer_ptr->get_intra_node_mbarrier_producer(pipeline_rank, stage),
                                                    total_tx_size);
               tokens_produced += 1;
@@ -1317,7 +1316,7 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
   uint32_t sparse_to_dense_map_stage = 0;
   uint32_t sparse_to_dense_map_parity = 0;
 
-  if (musa::ptx::elect_sync(~0)) {
+  if (mccl_ep::mtx::elect_sync(~0)) {
     // Each pipeline's S2G prefetches its own first s2d map for its first chunk.
     // Find the first chunk this pipeline will process.
     {
@@ -1331,15 +1330,15 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
             current_chunk_size = NUM_OF_TOKENS_PER_CHUNK;
           }
           const int32_t* s2d_base = sparse_to_dense_map + (node_rank * num_of_tokens_per_rank + i * NUM_OF_TOKENS_PER_CHUNK) * num_of_ranks_per_node;
-          musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                   musa::ptx::space_global,
+          mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                   mccl_ep::mtx::space_global,
                                    reinterpret_cast<void*>(smem_buffer_ptr->get_s2d_map_buffer_base(pipeline_rank, sparse_to_dense_map_stage)),
                                    reinterpret_cast<const void*>(s2d_base),
                                    (uint32_t)(current_chunk_size * num_of_ranks_per_node * sizeof(int32_t)),
                                    smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, sparse_to_dense_map_stage));
-          musa::ptx::mbarrier_arrive_expect_tx(musa::ptx::sem_release,
-                                               musa::ptx::scope_cta,
-                                               musa::ptx::space_shared,
+          mccl_ep::mtx::mbarrier_arrive_expect_tx(mccl_ep::mtx::sem_release,
+                                               mccl_ep::mtx::scope_cta,
+                                               mccl_ep::mtx::space_shared,
                                                smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, sparse_to_dense_map_stage),
                                                (uint32_t)(current_chunk_size * num_of_ranks_per_node * sizeof(int32_t)));
           break;
@@ -1362,8 +1361,8 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
       }
       for (int j = 0; j < NUM_LSA_TEAMS; j++) {
         // Per-pipeline self-sync (arrival count = 1, trivially satisfied)
-        uint64_t state_token = musa::ptx::mbarrier_arrive(smem_buffer_ptr->get_S2G_group_mbar(pipeline_rank));
-        while (!musa::ptx::mbarrier_try_wait(smem_buffer_ptr->get_S2G_group_mbar(pipeline_rank), state_token)) {}
+        uint64_t state_token = mccl_ep::mtx::mbarrier_arrive(smem_buffer_ptr->get_S2G_group_mbar(pipeline_rank));
+        while (!mccl_ep::mtx::mbarrier_try_wait(smem_buffer_ptr->get_S2G_group_mbar(pipeline_rank), state_token)) {}
 
         // Prefetch s2d map for next (chunk, node) pair for THIS pipeline
         {
@@ -1394,15 +1393,15 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
               next_chunk_size = NUM_OF_TOKENS_PER_CHUNK;
             }
             const int32_t* s2d_base = sparse_to_dense_map + (next_node_id * num_of_tokens_per_rank + next_chunk_id * NUM_OF_TOKENS_PER_CHUNK) * num_of_ranks_per_node;
-            musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                     musa::ptx::space_global,
+            mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                     mccl_ep::mtx::space_global,
                                      reinterpret_cast<void*>(smem_buffer_ptr->get_s2d_map_buffer_base(pipeline_rank, sparse_to_dense_map_stage ^ 1)),
                                      reinterpret_cast<const void*>(s2d_base),
                                      (uint32_t)(next_chunk_size * num_of_ranks_per_node * sizeof(int32_t)),
                                      smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, sparse_to_dense_map_stage ^ 1));
-            musa::ptx::mbarrier_arrive_expect_tx(musa::ptx::sem_release,
-                                                 musa::ptx::scope_cta,
-                                                 musa::ptx::space_shared,
+            mccl_ep::mtx::mbarrier_arrive_expect_tx(mccl_ep::mtx::sem_release,
+                                                 mccl_ep::mtx::scope_cta,
+                                                 mccl_ep::mtx::space_shared,
                                                  smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, sparse_to_dense_map_stage ^ 1),
                                                  (uint32_t)(next_chunk_size * num_of_ranks_per_node * sizeof(int32_t)));
           }
@@ -1412,7 +1411,7 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
         const rdma_to_attn_map_load_t* rdma_to_attn_map_load_base_addr = reinterpret_cast<const rdma_to_attn_map_load_t*>(rdma_to_attn_map +
                                                                          (node_id * rdma_to_attn_map_size_per_node + i * NUM_OF_TOKENS_PER_CHUNK));
 
-        while (!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, sparse_to_dense_map_stage), sparse_to_dense_map_parity)){}
+        while (!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, sparse_to_dense_map_stage), sparse_to_dense_map_parity)){}
 
         for (int k = 0; k < num_of_routing_info_load_iter_for_current_chunk; k++){
           rdma_to_attn_map_load_t rdma_to_attn_map_data = rdma_to_attn_map_load_base_addr[k];
@@ -1426,7 +1425,7 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
             if (token_needed_by_this_node){
               const sparse_to_dense_map_load_t* sparse_to_dense_map_load_addr = reinterpret_cast<const sparse_to_dense_map_load_t*>
                                                                                 (smem_buffer_ptr->get_s2d_map_buffer(pipeline_rank, sparse_to_dense_map_stage, k * NUM_OF_TOKENS_PER_LOAD_ITER + n));
-              while (!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_intra_node_mbarrier_producer(pipeline_rank, stage), producer_parity)){}
+              while (!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_intra_node_mbarrier_producer(pipeline_rank, stage), producer_parity)){}
 
               // Each pipeline has 1 S2G warp, so this thread handles ALL destination ranks
               for (int m = 0; m < NUM_OF_SPARSE_TO_DENSE_MAP_LOAD_ITER_PER_INPUT_TOKEN; m++){
@@ -1437,8 +1436,8 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
                   if (output_buffer_index != -1) {
                     int remote_rank_id = m * NUM_OF_OUTPUT_TOKENS_PER_LOAD_ITER + t;
                     TOKEN_DATA_TYPE* remote_token_addr = remote_expert_output_token[remote_rank_id] + (output_buffer_index * HIDDEN_DIM);
-                    musa::ptx::cp_async_bulk(musa::ptx::space_global,
-                                             musa::ptx::space_shared,
+                    mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_global,
+                                             mccl_ep::mtx::space_shared,
                                              reinterpret_cast<void*>(remote_token_addr),
                                              smem_buffer_ptr->get_token_buffer(pipeline_rank, stage),
                                              (uint32_t)(HIDDEN_DIM * sizeof(TOKEN_DATA_TYPE)));
@@ -1461,13 +1460,13 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
                   }
                 }
               }
-              musa::ptx::cp_async_bulk_commit_group();
+              mccl_ep::mtx::cp_async_bulk_commit_group();
               in_flight_s2g += 1;
               if (in_flight_s2g > NUM_OF_IN_FLIGHT_S2G) {
-                musa::ptx::cp_async_bulk_wait_group_read(musa::ptx::n32_t<NUM_OF_IN_FLIGHT_S2G>{});
+                mccl_ep::mtx::cp_async_bulk_wait_group_read(mccl_ep::mtx::n32_t<NUM_OF_IN_FLIGHT_S2G>{});
                 in_flight_s2g -= 1;
                 int notify_stage = (stage - NUM_OF_IN_FLIGHT_S2G) >= 0 ? (stage - NUM_OF_IN_FLIGHT_S2G) : (stage - NUM_OF_IN_FLIGHT_S2G + STAGES_PER_PIPELINE);
-                musa::ptx::mbarrier_arrive(smem_buffer_ptr->get_intra_node_mbarrier_consumer(pipeline_rank, notify_stage));
+                mccl_ep::mtx::mbarrier_arrive(smem_buffer_ptr->get_intra_node_mbarrier_consumer(pipeline_rank, notify_stage));
               }
 
               stage += 1;
@@ -1488,7 +1487,7 @@ __forceinline__ __device__ void S2G_warp_group_device_function(const int local_r
   // Drain all in-flight TMA S2G writes before returning.
   // Required because fused device_sync signals inter-rank completion
   // inside this kernel (no stream-ordering guarantee from a separate kernel).
-  musa::ptx::cp_async_bulk_wait_group(musa::ptx::n32_t<0>{});
+  mccl_ep::mtx::cp_async_bulk_wait_group(mccl_ep::mtx::n32_t<0>{});
   }
 }
 
@@ -1614,12 +1613,12 @@ __forceinline__ __device__ void intra_node_G2S_warp_group_device_function(const 
             const int stage_idx = my_abs_offset % ring_len;
             const uint32_t parity = 1u ^ ((uint32_t)(my_abs_offset / ring_len) & 1u);
 
-            while (!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_intra_node_mbarrier_G2S_consumer(stage_idx), parity)){}
+            while (!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_intra_node_mbarrier_G2S_consumer(stage_idx), parity)){}
 
             const uint16_t* rank_token_ptr = remote_expert_input_token[rank_id];
             uint32_t total_tx_size = 0;
-            musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                     musa::ptx::space_global,
+            mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                     mccl_ep::mtx::space_global,
                                      reinterpret_cast<void*>(smem_buffer_ptr->get_intra_node_token_G2S(stage_idx)),
                                      reinterpret_cast<const void*>(rank_token_ptr + (s2d_val * HIDDEN_DIM)),
                                      token_bytes,
@@ -1629,8 +1628,8 @@ __forceinline__ __device__ void intra_node_G2S_warp_group_device_function(const 
 
             if constexpr(BACKWARD_COMBINE) {
               const float* rank_prob_ptr = remote_expert_input_prob[rank_id];
-              musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                       musa::ptx::space_global,
+              mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                       mccl_ep::mtx::space_global,
                                        reinterpret_cast<void*>(smem_buffer_ptr->get_intra_node_prob_G2S(stage_idx)),
                                        reinterpret_cast<const void*>(rank_prob_ptr + (s2d_val * (experts_per_rank * num_of_ranks_per_node))),
                                        prob_bytes,
@@ -1641,9 +1640,9 @@ __forceinline__ __device__ void intra_node_G2S_warp_group_device_function(const 
 
             smem_buffer_ptr->intra_node_flag_G2S_buffer[stage_idx] = (global_rank == total_valid_count - 1);
 
-            musa::ptx::mbarrier_arrive_expect_tx(musa::ptx::sem_release,
-                                                 musa::ptx::scope_cta,
-                                                 musa::ptx::space_shared,
+            mccl_ep::mtx::mbarrier_arrive_expect_tx(mccl_ep::mtx::sem_release,
+                                                 mccl_ep::mtx::scope_cta,
+                                                 mccl_ep::mtx::space_shared,
                                                  smem_buffer_ptr->get_intra_node_mbarrier_G2S_producer(stage_idx),
                                                  total_tx_size);
           }
@@ -1828,8 +1827,8 @@ __forceinline__ __device__ void intra_node_red_warp_group_device_function(const 
 
             // Warp 0 waits for the producer; then the whole reduction group can read this stage.
             if (INTRA_NODE_RED_GROUP::warp_rank() == 0) {
-              if (musa::ptx::elect_sync(~0)) {
-                while (!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_intra_node_mbarrier_G2S_producer(token_stage), token_producer_parity)) {}
+              if (mccl_ep::mtx::elect_sync(~0)) {
+                while (!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_intra_node_mbarrier_G2S_producer(token_stage), token_producer_parity)) {}
               }
             }
             arrive_and_wait(INTRA_NODE_RED_GROUP::size(), 1);
@@ -1974,8 +1973,8 @@ __forceinline__ __device__ void intra_node_red_warp_group_device_function(const 
             // All reduction threads must finish consuming this G2S stage before the producer reuses it.
             arrive_and_wait(INTRA_NODE_RED_GROUP::size(), 1);
             if (INTRA_NODE_RED_GROUP::warp_rank() == 0) {
-              if (musa::ptx::elect_sync(~0)) {
-                musa::ptx::mbarrier_arrive(smem_buffer_ptr->get_intra_node_mbarrier_G2S_consumer(token_stage));
+              if (mccl_ep::mtx::elect_sync(~0)) {
+                mccl_ep::mtx::mbarrier_arrive(smem_buffer_ptr->get_intra_node_mbarrier_G2S_consumer(token_stage));
               }
             }
 
@@ -1997,8 +1996,8 @@ __forceinline__ __device__ void intra_node_red_warp_group_device_function(const 
 
           // Ensure any earlier TMA read from this S2G stage has completed before we overwrite it.
           if (INTRA_NODE_RED_GROUP::warp_rank() == 0) {
-            if (musa::ptx::elect_sync(~0)) {
-              musa::ptx::cp_async_bulk_wait_group_read(musa::ptx::n32_t<NUM_OF_STAGES_S2G - 1>{});
+            if (mccl_ep::mtx::elect_sync(~0)) {
+              mccl_ep::mtx::cp_async_bulk_wait_group_read(mccl_ep::mtx::n32_t<NUM_OF_STAGES_S2G - 1>{});
             }
           }
           // All reduction threads wait here before storing new data into this stage.
@@ -2099,18 +2098,18 @@ __forceinline__ __device__ void intra_node_red_warp_group_device_function(const 
           }
 
           // Publish these shared-memory writes to the async copy engine.
-          musa::ptx::fence_proxy_async(musa::ptx::space_shared);
+          mccl_ep::mtx::fence_proxy_async(mccl_ep::mtx::space_shared);
 
           // All threads must finish populating this S2G stage before the TMA thread launches the copy.
           arrive_and_wait(INTRA_NODE_RED_GROUP::size(), 1);
 
           // Warp 0 issues the S2G copies for this reduced destination token.
           if (INTRA_NODE_RED_GROUP::warp_rank() == 0) {
-            if (musa::ptx::elect_sync(~0)) {
+            if (mccl_ep::mtx::elect_sync(~0)) {
               uint16_t* current_token_addr = rdma_intra_node_red_token_base_ptr + (j * NUM_OF_TOKENS_PER_RDMA_TO_ATTN_LOAD_ITER + k) * HIDDEN_DIM;
               // Copy the reduced token from the S2G shared stage to the per-destination global buffer.
-              musa::ptx::cp_async_bulk(musa::ptx::space_global,
-                                       musa::ptx::space_shared,
+              mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_global,
+                                       mccl_ep::mtx::space_shared,
                                        reinterpret_cast<void*>(current_token_addr),
                                        reinterpret_cast<const void*>(smem_buffer_ptr->get_intra_node_token_S2G(dst_token_stage)),
                                        (uint32_t)(HIDDEN_DIM * sizeof(uint16_t)));
@@ -2118,15 +2117,15 @@ __forceinline__ __device__ void intra_node_red_warp_group_device_function(const 
               // Store the prob from shared to global(Optional).
               if constexpr(BACKWARD_COMBINE) {
                 float* current_prob_addr = rdma_intra_node_red_prob_base_ptr + (j * NUM_OF_TOKENS_PER_RDMA_TO_ATTN_LOAD_ITER + k) * (experts_per_rank * num_of_ranks_per_node);
-                musa::ptx::cp_async_bulk(musa::ptx::space_global,
-                                         musa::ptx::space_shared,
+                mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_global,
+                                         mccl_ep::mtx::space_shared,
                                          reinterpret_cast<void*>(current_prob_addr),
                                          reinterpret_cast<const void*>(smem_buffer_ptr->get_intra_node_prob_S2G(dst_token_stage)),
                                          (uint32_t)((experts_per_rank * num_of_ranks_per_node) * sizeof(float)));
 
               }
               // Group the token/prob copies for this destination token into one async-copy commit.
-              musa::ptx::cp_async_bulk_commit_group();
+              mccl_ep::mtx::cp_async_bulk_commit_group();
             }
           }
 
@@ -2144,9 +2143,9 @@ __forceinline__ __device__ void intra_node_red_warp_group_device_function(const 
           if constexpr(STREAMING_BATCH > 0) {
             if (streaming_pending >= STREAMING_BATCH) {
               if (INTRA_NODE_RED_GROUP::warp_rank() == 0) {
-                if (musa::ptx::elect_sync(~0)) {
+                if (mccl_ep::mtx::elect_sync(~0)) {
                   // Drain ALL outstanding TMA S2G writes
-                  musa::ptx::cp_async_bulk_wait_group(musa::ptx::n32_t<0>{});
+                  mccl_ep::mtx::cp_async_bulk_wait_group(mccl_ep::mtx::n32_t<0>{});
                   // Signal tokens ready to RDMA warp (cumulative, never reset).
                   // Volatile store instead of atomicExch: same block, shared memory
                   // is not cached by the async copy path. __threadfence_block() ensures TMA S2G
@@ -2166,11 +2165,11 @@ __forceinline__ __device__ void intra_node_red_warp_group_device_function(const 
     // End of chunk: drain remaining TMA writes + signal streaming counter
     if (streaming_pending > 0 || additional_in_flight_s2g > 0) {
       if (INTRA_NODE_RED_GROUP::warp_rank() == 0) {
-        if (musa::ptx::elect_sync(~0)) {
-          musa::ptx::cp_async_bulk_wait_group(musa::ptx::n32_t<0>{});
+        if (mccl_ep::mtx::elect_sync(~0)) {
+          mccl_ep::mtx::cp_async_bulk_wait_group(mccl_ep::mtx::n32_t<0>{});
           if constexpr(STREAMING_BATCH > 0) {
             cumulative_produced += streaming_pending;
-            __threadfence();  // device scope: flush L2→VRAM for NIC visibility (GDR)
+            mccl::utility::fenceReleaseGpu();  // Publish GDR payload before the counter.
             *((volatile uint32_t*)smem_buffer_ptr->rdma_streaming_counter) = cumulative_produced;
           }
         }
@@ -2182,8 +2181,8 @@ __forceinline__ __device__ void intra_node_red_warp_group_device_function(const 
     // Signal chunk-complete mbarrier unconditionally (for parity tracking)
     if constexpr(NUM_LSA_TEAMS != 1) {
       if (INTRA_NODE_RED_GROUP::warp_rank() == 0) {
-        if (musa::ptx::elect_sync(~0)) {
-          musa::ptx::mbarrier_arrive(&smem_buffer_ptr->intra_node_to_rdma_mbarrier_buffer[rdma_remote_node_id * MAX_NUM_OF_CHUNKS_PER_RANK + chunk_id]);
+        if (mccl_ep::mtx::elect_sync(~0)) {
+          mccl_ep::mtx::mbarrier_arrive(&smem_buffer_ptr->intra_node_to_rdma_mbarrier_buffer[rdma_remote_node_id * MAX_NUM_OF_CHUNKS_PER_RANK + chunk_id]);
         }
       }
     }
@@ -2335,7 +2334,7 @@ __forceinline__ __device__ void inter_node_N2N_warp_group_device_function(const 
       }
 
       // Wait for mbarrier (parity tracking -- reduction warp always arrives)
-      while (!musa::ptx::mbarrier_try_wait_parity(
+      while (!mccl_ep::mtx::mbarrier_try_wait_parity(
           &intra_node_to_rdma_mbarrier_buffer_ptr[rdma_remote_node_id * MAX_NUM_OF_CHUNKS_PER_RANK + chunk_id],
           token_consumer_parity)) {}
 
@@ -2357,7 +2356,7 @@ __forceinline__ __device__ void inter_node_N2N_warp_group_device_function(const 
 
     } else {
       // ---- FALLBACK PATH (STREAMING_BATCH == 0): original mbarrier-first ----
-      while (!musa::ptx::mbarrier_try_wait_parity(
+      while (!mccl_ep::mtx::mbarrier_try_wait_parity(
           &intra_node_to_rdma_mbarrier_buffer_ptr[rdma_remote_node_id * MAX_NUM_OF_CHUNKS_PER_RANK + chunk_id],
           token_consumer_parity)) {}
 
@@ -2576,8 +2575,8 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
               }
 
               const uint16_t* rank_token_ptr = remote_expert_input_token[rank_id];
-              musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                       musa::ptx::space_global,
+              mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                       mccl_ep::mtx::space_global,
                                        reinterpret_cast<void*>(smem_buffer_ptr->get_inter_node_token_G2S(stage_idx)),
                                        reinterpret_cast<const void*>(rank_token_ptr + (s2d_val * HIDDEN_DIM)),
                                        token_bytes,
@@ -2585,8 +2584,8 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
 
               if constexpr(BACKWARD_COMBINE) {
                 const float* rank_prob_ptr = remote_expert_input_prob[rank_id];
-                musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                         musa::ptx::space_global,
+                mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                         mccl_ep::mtx::space_global,
                                          reinterpret_cast<void*>(smem_buffer_ptr->get_inter_node_prob_G2S(stage_idx)),
                                          reinterpret_cast<const void*>(rank_prob_ptr + (s2d_val * (experts_per_rank * num_of_ranks_per_node))),
                                          prob_bytes,
@@ -2727,13 +2726,13 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
                     const uint32_t parity = 1u ^ ((uint32_t)(my_abs_offset / ring_len) & 1u);
 
                     if (my_abs_offset >= ring_len) {
-                      while (!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(stage_idx), parity)){}
+                      while (!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(stage_idx), parity)){}
                     }
 
                     const uint16_t* rank_token_ptr = remote_expert_input_token[rank_id];
                     uint32_t total_tx_size = 0;
-                    musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                             musa::ptx::space_global,
+                    mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                             mccl_ep::mtx::space_global,
                                              reinterpret_cast<void*>(smem_buffer_ptr->get_inter_node_token_G2S(stage_idx)),
                                              reinterpret_cast<const void*>(rank_token_ptr + (s2d_val * HIDDEN_DIM)),
                                              token_bytes,
@@ -2743,8 +2742,8 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
 
                     if constexpr(BACKWARD_COMBINE) {
                       const float* rank_prob_ptr = remote_expert_input_prob[rank_id];
-                      musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                               musa::ptx::space_global,
+                      mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                               mccl_ep::mtx::space_global,
                                                reinterpret_cast<void*>(smem_buffer_ptr->get_inter_node_prob_G2S(stage_idx)),
                                                reinterpret_cast<const void*>(rank_prob_ptr + (s2d_val * (experts_per_rank * num_of_ranks_per_node))),
                                                prob_bytes,
@@ -2755,9 +2754,9 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
 
                     smem_buffer_ptr->inter_node_flag_G2S_buffer[stage_idx] = (global_rank == total_valid_count - 1);
 
-                    musa::ptx::mbarrier_arrive_expect_tx(musa::ptx::sem_release,
-                                                         musa::ptx::scope_cta,
-                                                         musa::ptx::space_shared,
+                    mccl_ep::mtx::mbarrier_arrive_expect_tx(mccl_ep::mtx::sem_release,
+                                                         mccl_ep::mtx::scope_cta,
+                                                         mccl_ep::mtx::space_shared,
                                                          smem_buffer_ptr->get_inter_node_mbarrier_G2S_producer(stage_idx),
                                                          total_tx_size);
                   }
@@ -2814,7 +2813,7 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
               // Wait for consumer to free this stage.
               // When rdma_valid_count > ring_len, overflow ranks block here until RED consumes earlier stages (parity protocol).
               if (my_abs_offset >= ring_len) {
-                while (!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(stage_idx), parity)){}
+                while (!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(stage_idx), parity)){}
               }
 
               // Load the src token from this rdma inter-node group buffer chunk to shared memory entry.
@@ -2823,8 +2822,8 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
                                                                       (rdma_buffer_tile_id * MAX_NUM_OF_TOKENS_PER_RANK +
                                                                       i * NUM_OF_TOKENS_PER_CHUNK +
                                                                       j * NUM_OF_TOKENS_PER_GROUP + k) * HIDDEN_DIM;
-              musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                       musa::ptx::space_global,
+              mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                       mccl_ep::mtx::space_global,
                                        reinterpret_cast<void*>(smem_buffer_ptr->get_inter_node_token_G2S(stage_idx)),
                                        reinterpret_cast<const void*>(rdma_inter_node_group_token_load_addr),
                                        token_bytes,
@@ -2838,8 +2837,8 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
                                                                     i * NUM_OF_TOKENS_PER_CHUNK +
                                                                     j * NUM_OF_TOKENS_PER_GROUP + k) * (experts_per_rank * num_of_ranks_per_node);
 
-                musa::ptx::cp_async_bulk(musa::ptx::space_shared,
-                                         musa::ptx::space_global,
+                mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_shared,
+                                         mccl_ep::mtx::space_global,
                                          reinterpret_cast<void*>(smem_buffer_ptr->get_inter_node_prob_G2S(stage_idx)),
                                          reinterpret_cast<const void*>(rdma_inter_node_group_prob_load_addr),
                                          prob_bytes,
@@ -2849,9 +2848,9 @@ __forceinline__ __device__ void inter_node_G2S_warp_group_device_function(const 
               }
 
               // Inter-node token does not need flag since the red warp group will also read attn_to_rdma_map.
-              musa::ptx::mbarrier_arrive_expect_tx(musa::ptx::sem_release,
-                                                   musa::ptx::scope_cta,
-                                                   musa::ptx::space_shared,
+              mccl_ep::mtx::mbarrier_arrive_expect_tx(mccl_ep::mtx::sem_release,
+                                                   mccl_ep::mtx::scope_cta,
+                                                   mccl_ep::mtx::space_shared,
                                                    smem_buffer_ptr->get_inter_node_mbarrier_G2S_producer(stage_idx),
                                                    total_tx_size);
             }
@@ -3082,8 +3081,8 @@ __forceinline__ __device__ void inter_node_red_warp_group_device_function(const 
               }
             } else {
               if (warp_rank_within_pipeline == 0) {
-                if (musa::ptx::elect_sync(~0)) {
-                  while (!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_inter_node_mbarrier_G2S_producer(token_stage), token_producer_parity)) {}
+                if (mccl_ep::mtx::elect_sync(~0)) {
+                  while (!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_inter_node_mbarrier_G2S_producer(token_stage), token_producer_parity)) {}
                 }
               }
             }
@@ -3235,14 +3234,14 @@ __forceinline__ __device__ void inter_node_red_warp_group_device_function(const 
             // Then notify the producer warp to load next token entry to the shared memory as the shared memory can be reused.
             arrive_and_wait(NUM_OF_THREADS_PER_PIPELINE, 2 + pipeline_rank);
             if (warp_rank_within_pipeline == 0) {
-              if (musa::ptx::elect_sync(~0)) {
+              if (mccl_ep::mtx::elect_sync(~0)) {
                 if constexpr (NUM_LSA_TEAMS == 1) {
                   __threadfence_block();
                   *reinterpret_cast<volatile uint64_t*>(
                       smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(token_stage)) =
                       token_producer_count;
                 } else {
-                  musa::ptx::mbarrier_arrive(smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(token_stage));
+                  mccl_ep::mtx::mbarrier_arrive(smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(token_stage));
                 }
               }
             }
@@ -3278,8 +3277,8 @@ __forceinline__ __device__ void inter_node_red_warp_group_device_function(const 
             }
             // Wait until current src token ready in shared memory.
             if (warp_rank_within_pipeline == 0) { // this means that only wrap 0 in the pipeline participates
-              if (musa::ptx::elect_sync(~0)) {
-                while (!musa::ptx::mbarrier_try_wait_parity(smem_buffer_ptr->get_inter_node_mbarrier_G2S_producer(token_stage), token_producer_parity)){}
+              if (mccl_ep::mtx::elect_sync(~0)) {
+                while (!mccl_ep::mtx::mbarrier_try_wait_parity(smem_buffer_ptr->get_inter_node_mbarrier_G2S_producer(token_stage), token_producer_parity)){}
               }
             }
             arrive_and_wait(NUM_OF_THREADS_PER_PIPELINE, 2 + pipeline_rank); // named barrier, we wait for number of threads that must arrive before any can proceed
@@ -3420,8 +3419,8 @@ __forceinline__ __device__ void inter_node_red_warp_group_device_function(const 
             // Then notify the producer warp to load next token entry to the shared memory as the shared memory can be reused.
             arrive_and_wait(NUM_OF_THREADS_PER_PIPELINE, 2 + pipeline_rank);
             if (warp_rank_within_pipeline == 0) {
-              if (musa::ptx::elect_sync(~0)) {
-                musa::ptx::mbarrier_arrive(smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(token_stage));
+              if (mccl_ep::mtx::elect_sync(~0)) {
+                mccl_ep::mtx::mbarrier_arrive(smem_buffer_ptr->get_inter_node_mbarrier_G2S_consumer(token_stage));
               }
             }
 
@@ -3446,8 +3445,8 @@ __forceinline__ __device__ void inter_node_red_warp_group_device_function(const 
 
         // Select the TMA thread within the pipeline to wait for previously issued TMA S2G operations finish reading this entry.
         if (warp_rank_within_pipeline == 0) {
-          if (musa::ptx::elect_sync(~0)) {
-            musa::ptx::cp_async_bulk_wait_group_read(musa::ptx::n32_t<NUM_OF_STAGES_S2G_PER_PIPELINE - 1>{});
+          if (mccl_ep::mtx::elect_sync(~0)) {
+            mccl_ep::mtx::cp_async_bulk_wait_group_read(mccl_ep::mtx::n32_t<NUM_OF_STAGES_S2G_PER_PIPELINE - 1>{});
           }
         }
         // Make sure all threads within the pipeline have wait for previously issued TMA S2G operations finish reading this entry before storing new data to this entry.
@@ -3556,18 +3555,18 @@ __forceinline__ __device__ void inter_node_red_warp_group_device_function(const 
         }
 
         // Make sure the shared memory stored by current thread is visible by async proxy.
-        musa::ptx::fence_proxy_async(musa::ptx::space_shared);
+        mccl_ep::mtx::fence_proxy_async(mccl_ep::mtx::space_shared);
 
         // Make sure all threads within the pipeline have finished storing the current token entry and making it visible to async proxy.
         arrive_and_wait(NUM_OF_THREADS_PER_PIPELINE, 2 + pipeline_rank);
 
         // Select the TMA thread within the pipeline to issue S2G TMA operations for current token entry.
         if (warp_rank_within_pipeline == 0) {
-          if (musa::ptx::elect_sync(~0)) {
+          if (mccl_ep::mtx::elect_sync(~0)) {
             uint16_t* current_token_addr = attn_output_token_base_ptr + (j * NUM_OF_TOKENS_PER_GROUP + k) * HIDDEN_DIM;
             // Store the token from shared to global output.
-            musa::ptx::cp_async_bulk(musa::ptx::space_global,
-                                     musa::ptx::space_shared,
+            mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_global,
+                                     mccl_ep::mtx::space_shared,
                                      reinterpret_cast<void*>(current_token_addr),
                                      reinterpret_cast<const void*>(smem_buffer_ptr->get_inter_node_token_S2G(dst_token_stage)),
                                      (uint32_t)(HIDDEN_DIM * sizeof(uint16_t)));
@@ -3575,15 +3574,15 @@ __forceinline__ __device__ void inter_node_red_warp_group_device_function(const 
             // Store the prob from shared to global output.
             if constexpr(BACKWARD_COMBINE) {
               float* current_prob_addr = attn_output_prob_base_ptr + (j * NUM_OF_TOKENS_PER_GROUP + k) * (experts_per_rank * num_of_ranks_per_node * NUM_LSA_TEAMS);
-              musa::ptx::cp_async_bulk(musa::ptx::space_global,
-                                       musa::ptx::space_shared,
+              mccl_ep::mtx::cp_async_bulk(mccl_ep::mtx::space_global,
+                                       mccl_ep::mtx::space_shared,
                                        reinterpret_cast<void*>(current_prob_addr),
                                        reinterpret_cast<const void*>(smem_buffer_ptr->get_inter_node_prob_S2G(dst_token_stage)),
                                        (uint32_t)((experts_per_rank * num_of_ranks_per_node * NUM_LSA_TEAMS) * sizeof(float)));
 
             }
             // Commit S2G TMA operations for this dst token into a bulk async copy group.
-            musa::ptx::cp_async_bulk_commit_group();
+            mccl_ep::mtx::cp_async_bulk_commit_group();
           }
         }
 
@@ -3692,14 +3691,14 @@ __global__ void dispatch_kernel(const __grid_constant__ dispatch_kernel_param_t<
     for (int p = 0; p < NUM_PIPELINES; p++) {
       for (int s = 0; s < STAGES_PER_PIPELINE; s++) {
         int abs_stage = p * STAGES_PER_PIPELINE + s;
-        musa::ptx::mbarrier_init(smem_buffer_ptr->intra_node_mbarrier_buffer + 2 * abs_stage, 1);
-        musa::ptx::mbarrier_init(smem_buffer_ptr->intra_node_mbarrier_buffer + 2 * abs_stage + 1, 1);
+        mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->intra_node_mbarrier_buffer + 2 * abs_stage, 1);
+        mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->intra_node_mbarrier_buffer + 2 * abs_stage + 1, 1);
       }
-      musa::ptx::mbarrier_init(smem_buffer_ptr->get_s2d_map_mbar(p, 0), 1);
-      musa::ptx::mbarrier_init(smem_buffer_ptr->get_s2d_map_mbar(p, 1), 1);
-      musa::ptx::mbarrier_init(smem_buffer_ptr->get_S2G_group_mbar(p), 1);
+      mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->get_s2d_map_mbar(p, 0), 1);
+      mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->get_s2d_map_mbar(p, 1), 1);
+      mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->get_S2G_group_mbar(p), 1);
     }
-    musa::ptx::fence_proxy_async(musa::ptx::space_shared);
+    mccl_ep::mtx::fence_proxy_async(mccl_ep::mtx::space_shared);
   }
 
   __syncthreads();
@@ -3827,11 +3826,11 @@ __global__ void combine_kernel(const __grid_constant__ combine_kernel_param_t<LS
     for (int i = 0; i < NUM_OF_STAGES_G2S; i++) {
       // Initialize mbarrier
       if constexpr(NUM_LSA_TEAMS != 1) {
-        musa::ptx::mbarrier_init(smem_buffer_ptr->intra_node_mbarrier_G2S_buffer + 2 * i, 1);
-        musa::ptx::mbarrier_init(smem_buffer_ptr->intra_node_mbarrier_G2S_buffer + 2 * i + 1, 1);
+        mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->intra_node_mbarrier_G2S_buffer + 2 * i, 1);
+        mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->intra_node_mbarrier_G2S_buffer + 2 * i + 1, 1);
       }
-      musa::ptx::mbarrier_init(smem_buffer_ptr->inter_node_mbarrier_G2S_buffer + 2 * i, 1);
-      musa::ptx::mbarrier_init(smem_buffer_ptr->inter_node_mbarrier_G2S_buffer + 2 * i + 1, 1);
+      mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->inter_node_mbarrier_G2S_buffer + 2 * i, 1);
+      mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->inter_node_mbarrier_G2S_buffer + 2 * i + 1, 1);
       if constexpr(NUM_LSA_TEAMS == 1) {
         smem_buffer_ptr->inter_node_mbarrier_G2S_buffer[2 * i] = 0;
         smem_buffer_ptr->inter_node_mbarrier_G2S_buffer[2 * i + 1] = 0;
@@ -3841,7 +3840,7 @@ __global__ void combine_kernel(const __grid_constant__ combine_kernel_param_t<LS
       // Initialize mbarrier
       for (int i = 0; i < NUM_LSA_TEAMS - 1; i++) {
         for (int j = 0; j < MAX_NUM_OF_CHUNKS_PER_RANK; j++) {
-          musa::ptx::mbarrier_init(smem_buffer_ptr->intra_node_to_rdma_mbarrier_buffer + i * MAX_NUM_OF_CHUNKS_PER_RANK + j, 1);
+          mccl_ep::mtx::mbarrier_init(smem_buffer_ptr->intra_node_to_rdma_mbarrier_buffer + i * MAX_NUM_OF_CHUNKS_PER_RANK + j, 1);
         }
       }
     }
@@ -3850,7 +3849,7 @@ __global__ void combine_kernel(const __grid_constant__ combine_kernel_param_t<LS
       *(smem_buffer_ptr->rdma_streaming_counter) = 0u;
     }
     // Make mbarriers initialization visible to async proxy(TMA).
-    musa::ptx::fence_proxy_async(musa::ptx::space_shared);
+    mccl_ep::mtx::fence_proxy_async(mccl_ep::mtx::space_shared);
   }
 
   // Make sure all the warps wait for mbarriers to be initialized before producing/consuming data.
@@ -4138,7 +4137,7 @@ __global__ void scan(const uint8_t* input_routing_map,
     tmp_state_t tmp_data{PRIV_SUM, rank_acc};
     uint64_t data = *reinterpret_cast<uint64_t*>(&tmp_data);
     *reinterpret_cast<volatile uint64_t*>(tmp_dst) = data;
-    __threadfence();
+    mccl::utility::fenceReleaseGpu();
   }
 
   // Each thread within a MUSA block load previous blocks' block level sum for a single rank at a time.

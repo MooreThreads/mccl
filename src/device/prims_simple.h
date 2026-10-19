@@ -198,7 +198,7 @@ class Primitives<
     if (flags & (Recv*RolePostRecv | Send*RolePostSend)) {
       step += StepPerSlice;
       /* Make sure previous memory operations are visible, then update the step */
-      __threadfence_system();
+      mccl::utility::fenceReleaseSystemWithFlush();
       st_relaxed_sys_global(connStepPtr, step);
     }
   }

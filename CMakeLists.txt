@@ -21,8 +21,15 @@ if(NOT CMAKE_MUSA_COMPILER)
 endif()
 
 set(MUSA_VERBOSE_BUILD ON)
-set(MTCC_LLD /usr/local/musa/bin/lld)
-set(MUSA_ARCHS mp_31)
+set(MTCC_LLD "${MUSA_PATH}/bin/lld")
+set(MUSA_LLVMGOLD "${MUSA_PATH}/lib/LLVMgold.so")
+# The release library is a multi-architecture fat binary.  Keep this as a
+# CMake list so callers can still override it for a single-architecture
+# developer build (for example, -DMCCL_MUSA_ARCHS=mp_31).  Shell callers
+# must quote multi-architecture values: -DMCCL_MUSA_ARCHS='mp_31;mp_32'.
+set(MCCL_MUSA_ARCHS "mp_31;mp_32" CACHE STRING
+    "MUSA architectures embedded in libmccl (semicolon-separated)")
+set(MCCL_REQUESTED_ARCHS "${MCCL_MUSA_ARCHS}")
 
 # Version information
 # Read makefiles/version.mk file
@@ -60,6 +67,7 @@ option(DEBUG "Enable debug build" ON)
 option(ASAN "Enable Address Sanitizer" OFF)
 option(UBSAN "Enable Undefined Behavior Sanitizer" OFF)
 option(TRACE "Enable tracing" ON)
+option(USDT "Enable USDT probes" ON)
 option(WERROR "Treat warnings as errors" OFF)
 option(PROFAPI "Enable profiling API" OFF)
 option(MTTX "Enable MTTX" ON)
@@ -171,27 +179,65 @@ if(NOT DEFINED CMAKE_MUSA_ARCHITECTURES OR CMAKE_MUSA_ARCHITECTURES STREQUAL "")
     message(STATUS "MUSA version: ${MUSA_MAJOR}.${MUSA_MINOR}")
 
     if(MUSA_MAJOR EQUAL 4)
-        set(CMAKE_MUSA_ARCHITECTURES "mp_31")
+        set(CMAKE_MUSA_ARCHITECTURES "${MCCL_REQUESTED_ARCHS}")
     else()
         # For future MUSA versions, include all architectures up to the latest known
-        set(CMAKE_MUSA_ARCHITECTURES "mp_21")
+        set(CMAKE_MUSA_ARCHITECTURES "${MCCL_REQUESTED_ARCHS}")
     endif()
 endif()
 message(STATUS "Using MUSA_ARCHITECTURES: ${CMAKE_MUSA_ARCHITECTURES}")
 
+# Canonicalize the effective architecture set before any target or list(GET)
+# consumes it.  This mirrors the top-level Makefile's strip/sort behavior and
+# turns duplicate or malformed inputs into an early, actionable error.
+set(MCCL_SUPPORTED_MUSA_ARCHS mp_31 mp_32)
+set(MCCL_EFFECTIVE_ARCHS)
+foreach(_arch IN LISTS CMAKE_MUSA_ARCHITECTURES)
+    string(STRIP "${_arch}" _arch)
+    if(_arch STREQUAL "")
+        continue()
+    endif()
+    list(APPEND MCCL_EFFECTIVE_ARCHS "${_arch}")
+endforeach()
+list(REMOVE_DUPLICATES MCCL_EFFECTIVE_ARCHS)
+list(SORT MCCL_EFFECTIVE_ARCHS)
+
+if(NOT MCCL_EFFECTIVE_ARCHS)
+    message(FATAL_ERROR
+        "MCCL architecture list is empty. Set -DMCCL_MUSA_ARCHS='mp_31;mp_32' "
+        "or -DCMAKE_MUSA_ARCHITECTURES=mp_31;mp_32.")
+endif()
+
+foreach(_arch IN LISTS MCCL_EFFECTIVE_ARCHS)
+    if(NOT _arch IN_LIST MCCL_SUPPORTED_MUSA_ARCHS)
+        message(FATAL_ERROR
+            "Unsupported MCCL architecture '${_arch}'. "
+            "Supported architectures: ${MCCL_SUPPORTED_MUSA_ARCHS}")
+    endif()
+endforeach()
+
+set(CMAKE_MUSA_ARCHITECTURES "${MCCL_EFFECTIVE_ARCHS}")
+set(MUSA_ARCHS "${MCCL_EFFECTIVE_ARCHS}")
+string(REPLACE ";" "_" MCCL_ARCH_KEY "${MUSA_ARCHS}")
+string(REPLACE ";" " " MCCL_BUILD_ARCHS_RECORD "${MUSA_ARCHS}")
+set(MCCL_BUILD_ARCHS_FILE "${CMAKE_BINARY_DIR}/obj/device/build_archs")
+file(WRITE "${CMAKE_BINARY_DIR}/write_build_archs.cmake"
+  "file(MAKE_DIRECTORY \"${CMAKE_BINARY_DIR}/obj/device\")\n"
+  "file(WRITE \"${MCCL_BUILD_ARCHS_FILE}\" \"${MCCL_BUILD_ARCHS_RECORD}\")\n")
+list(GET MUSA_ARCHS 0 MUSA_PRIMARY_ARCH)
+message(STATUS "Effective MUSA architectures: ${MUSA_ARCHS} (primary: ${MUSA_PRIMARY_ARCH})")
+message(STATUS "MCCL architecture cache key: ${MCCL_ARCH_KEY}")
+
 # Dynamically derive MARCH and MARCH_TYPE from CMAKE_MUSA_ARCHITECTURES
 # Match Makefile behavior: use first architecture and convert to numeric format
-if(CMAKE_MUSA_ARCHITECTURES)
-    list(GET CMAKE_MUSA_ARCHITECTURES 0 FIRST_ARCH)
-    # Convert architecture code to MARCH value (e.g., "35" -> 35, "mp_31" -> 31)
-    if(FIRST_ARCH MATCHES "mp_([0-9]+)")
-        set(MARCH "${CMAKE_MATCH_1}")
-    else()
-        set(MARCH "${FIRST_ARCH}")
-    endif()
-    math(EXPR MARCH_TYPE "${MARCH} * 10")
-    message(STATUS "Derived MARCH=${MARCH}, MARCH_TYPE=${MARCH_TYPE} from architecture ${FIRST_ARCH}")
+# Convert architecture code to MARCH value (e.g., "mp_31" -> 31).
+if(MUSA_PRIMARY_ARCH MATCHES "mp_([0-9]+)")
+    set(MARCH "${CMAKE_MATCH_1}")
+else()
+    set(MARCH "${MUSA_PRIMARY_ARCH}")
 endif()
+math(EXPR MARCH_TYPE "${MARCH} * 10")
+message(STATUS "Derived MARCH=${MARCH}, MARCH_TYPE=${MARCH_TYPE} from architecture ${MUSA_PRIMARY_ARCH}")
 
 add_definitions(-DMARCH_TYPE=${MARCH_TYPE})
 
@@ -206,7 +252,7 @@ set(CXXFLAGS_BASE "${CXXFLAGS_BASE} -I${MUSAToolkit_INCLUDE_DIRS} -I${MUSAToolki
 
 # Set base CXX flags
 set(CMAKE_CXX_FLAGS "${CXXFLAGS_BASE}")
-set(MUSA_MCC_FLAGS "${MUSA_MCC_FLAGS} -x musa -Xmtxas -maxrregcount=96 -Xfatbin -fPIC --offload-arch=mp_${MARCH} -DMARCH_TYPE=${MARCH_TYPE} -DMARCH=${MARCH}")
+set(MUSA_MCC_FLAGS "${MUSA_MCC_FLAGS} -x musa -Xmtxas -maxrregcount=96 -Xfatbin -fPIC -DMARCH_TYPE=${MARCH_TYPE} -DMARCH=${MARCH}")
 set(KERNEL_DEVICE_FLAGS
     -x musa
     -mtgpu
@@ -216,7 +262,6 @@ set(KERNEL_DEVICE_FLAGS
     -fgpu-rdc
     -fPIC
     --musa-device-only
-    --offload-arch=${MUSA_ARCHS}
     -resource-usage
     "SHELL:-mllvm -mtgpu-assume-nested-constant-as-global"
     "SHELL:-mllvm -misched-topdown"
@@ -272,6 +317,10 @@ endif()
 # Additional options
 if(TRACE)
     add_definitions(-DENABLE_TRACE)
+endif()
+
+if(USDT)
+    add_definitions(-DENABLE_USDT)
 endif()
 
 if(NOT MTTX)

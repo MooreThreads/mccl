@@ -1,0 +1,20 @@
+# Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# Archive boundary: keep internal-only material out of public exports.
+# Patterns are anchored to the repository root; unanchored directory patterns
+# would also exclude legitimate nested paths such as contrib/mccl_ep/tests/.
+/release/          export-ignore
+/.mthreads-ci.yml  export-ignore
+/.sast.yml         export-ignore
+/.gitmodules       export-ignore
+/maint/            export-ignore
+/.github/          export-ignore
+/run-unittest.sh   export-ignore
+/gen-cov.sh        export-ignore
+/unittest/         export-ignore
+/tests/            export-ignore
+/docs/             export-ignore
+/.ci/              export-ignore
+/bindings/ir/      export-ignore
+/AGENT.md          export-ignore

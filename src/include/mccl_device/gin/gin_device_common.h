@@ -25,6 +25,10 @@
 #define MCCL_GIN_PROXY_ENABLE 1
 #endif
 
+#ifndef MCCL_GIN_MAX_CONTEXTS
+#define MCCL_GIN_MAX_CONTEXTS MCCL_GIN_MAX_CONNECTIONS
+#endif
+
 #ifndef MCCL_GIN_GDAKI_ENABLE
 #if MUSA_VERSION >= 40300 && __MUSA_ARCH__ >= 310
 #define MCCL_GIN_GDAKI_ENABLE 1
@@ -37,18 +41,68 @@
   (((MCCL_GIN_PROXY_ENABLE) ? 1u : 0u) << (unsigned)MCCL_NET_DEVICE_GIN_PROXY | \
    ((MCCL_GIN_GDAKI_ENABLE) ? 1u : 0u) << (unsigned)MCCL_NET_DEVICE_GIN_GDAKI)
 
+enum mcclGinOptFlags {
+  mcclGinOptFlagsDefault = 0,
+  mcclGinOptFlagsMaySkipCreditCheck = 1 << 0,
+  mcclGinOptFlagsAggregateRequests = 1 << 1,
+};
+
+enum mcclGinResourceSharingMode : uint8_t {
+  MCCL_GIN_RESOURCE_SHARING_GPU = 0,
+  MCCL_GIN_RESOURCE_SHARING_CTA = 1,
+  MCCL_GIN_RESOURCE_SHARING_THREAD = 2,
+};
+
 struct mcclGinCtx {
+  unsigned backendMask;
   mcclNetDeviceType backend;
   int rank;
   int nRanks;
   void* handle;
+  int contextId;
+  uint8_t resourceSharingMode;
+  bool ringOnly;
+  uint32_t signalBase, counterBase;
+};
+
+// Distinguishes the two signal destinations the device/backend boundary must
+// keep apart: a slot in MCCL's internal signal pool (INDEXED) versus a 64-bit
+// value at a byte offset in a caller-registered window (VA). A VA signal must
+// never be reduced to an INDEXED one, and vice versa.
+enum mcclGinSignalType {
+  MCCL_GIN_SIGNAL_TYPE_NONE,
+  MCCL_GIN_SIGNAL_TYPE_VA,
+  MCCL_GIN_SIGNAL_TYPE_INDEXED,
+};
+
+struct mcclGinSignalDescriptor {
+  mcclGinSignalType type;
+  union {
+    struct {
+      // Per-context GIN device handle for the signal window (the backend's
+      // remote-key source) plus the GIN-relative byte offset of the signal.
+      mcclGinWindow_t signalWindow;
+      size_t signalOffset;
+      // The full window, retained for local read/wait/reset mapping.
+      mcclWindow_t localWindow;
+    } vaSignal;
+    struct {
+      mcclGinSignal_t signalId;
+    } indexedSignal;
+  };
+  bool isStrong;
+};
+
+struct mcclGinOffsetPtr {
+  uint64_t* ptr;
+  uint64_t offset;
 };
 
 template <unsigned backendMask>
 struct mcclGinCtx_M : mcclGinCtx {};
 
 struct mcclGinDescriptorSmem {
-  alignas(16) char space[64];
+  alignas(64) char space[128];
 };
 
 #ifdef __MUSACC__
@@ -57,8 +111,8 @@ struct mcclGinApi_Put {
   template <typename Coop, typename SerializeSameWarp>
   MCCL_DEVICE_INLINE static void call(mcclGinCtx, Coop coop, int peer, bool hasWins,
                                       mcclGinWindow_t dstWin, size_t dstOff, mcclGinWindow_t srcWin,
-                                      size_t srcOff, size_t bytes, bool hasSignal,
-                                      mcclGinSignal_t signalId, mcclGinSignalOp_t signalOp,
+                                      size_t srcOff, size_t bytes, mcclGinSignalDescriptor signal,
+                                      mcclGinSignalOp_t signalOp,
                                       uint64_t signalOpArg, bool hasCounter,
                                       mcclGinCounter_t counterId, bool hasDescriptor,
                                       mcclGinDescriptorSmem* descriptor,
@@ -80,8 +134,8 @@ template <mcclNetDeviceType backend>
 struct mcclGinApi_PutValue {
   template <typename Coop, typename T, typename SerializeSameWarp>
   MCCL_DEVICE_INLINE static void call(mcclGinCtx, Coop coop, int peer, mcclGinWindow_t dstWin,
-                                      size_t dstOff, T srcData, bool hasSignal,
-                                      mcclGinSignal_t signalId, mcclGinSignalOp_t signalOp,
+                                      size_t dstOff, T srcData, mcclGinSignalDescriptor signal,
+                                      mcclGinSignalOp_t signalOp,
                                       uint64_t signalOpArg, bool hasDescriptor,
                                       mcclGinDescriptorSmem* descriptor,
                                       SerializeSameWarp,
@@ -99,7 +153,7 @@ struct mcclGinApi_GetCounterPtr {
 
 template <mcclNetDeviceType backend>
 struct mcclGinApi_ResetSignal {
-  MCCL_DEVICE_INLINE static void call(mcclGinCtx, mcclGinSignal_t signalId);
+  MCCL_DEVICE_INLINE static void call(mcclGinCtx, mcclGinSignalDescriptor signal);
 };
 
 template <mcclNetDeviceType backend>
@@ -156,6 +210,33 @@ MCCL_DEVICE_INLINE static decltype(auto) mcclGinCall(mcclGinCtx_M<beMask> ctx, A
         __builtin_unreachable();
     }
   }
+}
+
+template <template <mcclNetDeviceType> typename ApiFn, bool ringOnlySubmission, unsigned beMask,
+          typename... Arg>
+MCCL_DEVICE_INLINE static decltype(auto) mcclGinCallWithMode(mcclGinCtx_M<beMask> ctx,
+                                                             Arg&&... arg) {
+  if constexpr (ringOnlySubmission) {
+#if MCCL_GIN_GDAKI_ENABLE
+    static_assert((beMask & (1u << (int)MCCL_NET_DEVICE_GIN_GDAKI)) != 0,
+                  "Ring-only submission specialization requires a GDAKI backend mask");
+    return ApiFn<MCCL_NET_DEVICE_GIN_GDAKI>::template call<true>(ctx,
+                                                                 static_cast<Arg&&>(arg)...);
+#else
+    __builtin_unreachable();
+#endif
+  } else {
+    return mcclGinCall<ApiFn>(ctx, static_cast<Arg&&>(arg)...);
+  }
+}
+
+// Runtime dispatch for the exported C/IR entry points.
+template <template <mcclNetDeviceType> typename ApiFn, typename... Arg>
+MCCL_DEVICE_INLINE static decltype(auto) mcclGinCall(mcclGinCtx ctx, Arg&&... arg) {
+  if (!(ctx.backendMask & (1u << unsigned(ctx.backend)))) __builtin_unreachable();
+  mcclGinCtx_M<MCCL_GIN_BACKEND_MASK_ALL> typed;
+  static_cast<mcclGinCtx&>(typed) = ctx;
+  return mcclGinCall<ApiFn>(typed, static_cast<Arg&&>(arg)...);
 }
 #endif
 

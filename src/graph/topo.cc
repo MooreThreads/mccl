@@ -19,15 +19,17 @@
 #include "coll_net.h"
 #include "transport.h"
 #include <sys/stat.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include "cpuset.h"
 #include "bootstrap.h"
+#include <algorithm>
 #include <mutex>
 
 #define BUSID_SIZE (sizeof("0000:00:00.0"))
 #define BUSID_REDUCED_SIZE (sizeof("0000:00"))
 
-const char* topoNodeTypeStr[] = { "GPU", "PCI", "NVS", "CPU", "NIC", "NET" };
+const char* topoNodeTypeStr[] = { "GPU", "PCI", "NVS", "CPU", "NIC", "NET", "GIN" };
 const char* topoLinkTypeStr[] = { "LOC", "MTL", "",    "C2C", "PCI",    "",    "",    "",    "", "SYS", "NET" };
 const char* topoPathTypeStr[] = { "LOC", "MTL", "NVB", "C2C", "PIX", "PXB", "P2C", "PXN", "PHB", "SYS", "NET", "DIS" };
 
@@ -133,7 +135,7 @@ mcclResult_t mcclTopoCreateNode(struct mcclTopoSystem* system, struct mcclTopoNo
     n->cpu.arch = MCCL_TOPO_UNDEF;
     n->cpu.vendor = MCCL_TOPO_UNDEF;
     n->cpu.model = MCCL_TOPO_UNDEF;
-  } else if (type == NET) {
+  } else if (type == NET || type == GIN) {
     n->net.asic = 0ULL;
     n->net.port = MCCL_TOPO_UNDEF;
     n->net.bw = 0.0;
@@ -306,7 +308,7 @@ static mcclResult_t mcclTopoPrintRec(struct mcclTopoNode* node, struct mcclTopoN
       if (link->type == LINK_PCI) {
         MCCLCHECK(mcclTopoPrintRec(link->remNode, node, line, nextOffset));
       } else {
-        if (link->remNode->type == NET) {
+        if (link->remNode->type == NET || link->remNode->type == GIN) {
           sprintf(line+nextOffset, "%s/%lx-%lx (%d/%lx/%d/%f)", topoNodeTypeStr[link->remNode->type], MCCL_TOPO_ID_SYSTEM_ID(link->remNode->id), MCCL_TOPO_ID_LOCAL_ID(link->remNode->id), link->remNode->net.collSupport, link->remNode->net.asic, link->remNode->net.port, link->remNode->net.bw);
         } else {
           sprintf(line+nextOffset, "%s/%lx-%lx", topoNodeTypeStr[link->remNode->type], MCCL_TOPO_ID_SYSTEM_ID(link->remNode->id), MCCL_TOPO_ID_LOCAL_ID(link->remNode->id));
@@ -401,15 +403,41 @@ mcclResult_t mcclTopoAddNet(struct mcclXmlNode* xmlNet, struct mcclTopoSystem* s
   return mcclSuccess;
 }
 
+static mcclResult_t mcclTopoAddGin(struct mcclXmlNode* xmlGin, struct mcclTopoSystem* system,
+                                  struct mcclTopoNode* nic, int systemId) {
+  int dev;
+  MCCLCHECK(xmlGetAttrInt(xmlGin, "dev", &dev));
+  int64_t ginId = MCCL_TOPO_ID(systemId, dev);
+  struct mcclTopoNode* gin;
+  MCCLCHECK(mcclTopoCreateNode(system, &gin, GIN, ginId));
+  gin->net.dev = dev;
+
+  const char* str;
+  MCCLCHECK(xmlGetAttr(xmlGin, "guid", &str));
+  gin->net.asic = str ? strtoull(str, NULL, 16) : ginId;
+  int mbps;
+  MCCLCHECKNOWARN(xmlGetAttrIntDefault(xmlGin, "speed", &mbps, 0), MCCL_GRAPH);
+  if (mbps <= 0) mbps = 10000;
+  gin->net.bw = mbps / 8000.0;
+  MCCLCHECKNOWARN(xmlGetAttrIntDefault(xmlGin, "port", &gin->net.port, 0), MCCL_GRAPH);
+
+  MCCLCHECK(mcclTopoConnectNodes(nic, gin, LINK_NET, gin->net.bw));
+  MCCLCHECK(mcclTopoConnectNodes(gin, nic, LINK_NET, gin->net.bw));
+  return mcclSuccess;
+}
+
 mcclResult_t mcclTopoAddNic(struct mcclXmlNode* xmlNic, struct mcclTopoSystem* system, struct mcclTopoNode* nic, int systemId) {
   for (int s=0; s<xmlNic->nSubs; s++) {
     struct mcclXmlNode* xmlNet = xmlNic->subs[s];
-    if (strcmp(xmlNet->name, "net") != 0) continue;
+    bool net = strcmp(xmlNet->name, "net") == 0;
+    bool gin = strcmp(xmlNet->name, "gin") == 0;
+    if (!net && !gin) continue;
     int index;
     MCCLCHECK(xmlGetAttrIndex(xmlNet, "dev", &index));
     // This means that the "dev" attribute wasn't set on this net xml node. That means it should not be added to the system topology graph
     if (index == -1) continue;
-    MCCLCHECK(mcclTopoAddNet(xmlNet, system, nic, systemId));
+    if (net) MCCLCHECK(mcclTopoAddNet(xmlNet, system, nic, systemId));
+    if (gin) MCCLCHECK(mcclTopoAddGin(xmlNet, system, nic, systemId));
   }
   return mcclSuccess;
 }
@@ -568,8 +596,19 @@ mcclResult_t mcclTopoAddCpu(struct mcclXmlNode* xmlCpu, struct mcclTopoSystem* s
   return mcclSuccess;
 }
 
-// 1 for bond, 0 for 400G, 2 for 200G.
+// 1 for bond, 0 for 400G, 2 for 200G, 3 for Jingneng multi-node adaptation.
 MCCL_PARAM(TopoEnhance, "TOPO_ENHANCE", 0);
+
+static thread_local bool topoEnhanceJingnengActive = false;
+
+static bool mcclTopoEnhanceUsesJingnengModel() {
+  return mcclParamTopoEnhance() == 3 && topoEnhanceJingnengActive;
+}
+
+static bool mcclTopoEnhanceUsesHgModel() {
+  int enhance = mcclParamTopoEnhance();
+  return enhance == 2 || mcclTopoEnhanceUsesJingnengModel();
+}
 
 mcclResult_t mcclTopoAddMtLinks(struct mcclXmlNode* node, struct mcclTopoSystem* system, const char* parentBusId, int systemId, float multi) {
   if (strcmp(node->name, "mtlink") == 0) {
@@ -692,6 +731,26 @@ mcclResult_t mcclTopoAddC2c(struct mcclXmlNode* node, struct mcclTopoSystem* sys
   return mcclSuccess;
 }
 
+static void mcclTopoScaleGpuPciBw(struct mcclTopoSystem* system, float factor) {
+  for (int n = 0; n < system->nodes[GPU].count; n++) {
+    struct mcclTopoNode* gpu = system->nodes[GPU].nodes + n;
+    for (int l = 0; l < gpu->nlinks; l++) {
+      if (gpu->links[l].type != LINK_PCI) continue;
+      gpu->links[l].bw *= factor;
+      struct mcclTopoNode* parentNode = gpu->links[l].remNode;
+      if (parentNode == nullptr) continue;
+      for (int rl = 0; rl < parentNode->nlinks; rl++) {
+        if (parentNode->links[rl].remNode == gpu &&
+            parentNode->links[rl].type == LINK_PCI) {
+          parentNode->links[rl].bw *= factor;
+          break;
+        }
+      }
+      break;
+    }
+  }
+}
+
 mcclResult_t mcclTopoGetSystemFromXml(struct mcclXml* xml, struct mcclTopoSystem** topoSystem, const uint64_t localHostHash) {
   MCCLCHECK(mcclCalloc(topoSystem, 1));
   struct mcclTopoSystem* system = *topoSystem;
@@ -710,7 +769,7 @@ mcclResult_t mcclTopoGetSystemFromXml(struct mcclXml* xml, struct mcclTopoSystem
     return mcclInvalidArgument;
   }
   
-  float multi = (mcclParamTopoEnhance() == 1 ||  mcclParamTopoEnhance() == 2) ? 0.5 : 1;
+  float multi = (mcclParamTopoEnhance() == 1 || mcclTopoEnhanceUsesHgModel()) ? 0.5 : 1;
   MCCLCHECK(mcclTopoAddMtLinks(topNode, *topoSystem, NULL, 0, multi));
   MCCLCHECK(mcclTopoAddC2c(topNode, *topoSystem, NULL, 0));
   MCCLCHECK(mcclTopoAddPciLinks(topNode, *topoSystem, NULL, 0));
@@ -718,6 +777,12 @@ mcclResult_t mcclTopoGetSystemFromXml(struct mcclXml* xml, struct mcclTopoSystem
   MCCLCHECK(mcclTopoFlattenBcmSwitches(*topoSystem));
   MCCLCHECK(mcclTopoConnectCpus(*topoSystem));
   MCCLCHECK(mcclTopoSortSystem(*topoSystem));
+  // For Jingneng HG multi-node modeling, halve GPU-to-PCI bandwidth alongside
+  // MTLink so two 24 GB/s channels per 400G NIC split across both GPUs in each
+  // normalized two-GPU affinity group rather than replaying onto one GPU.
+  if (mcclTopoEnhanceUsesJingnengModel()) {
+    mcclTopoScaleGpuPciBw(*topoSystem, 0.5f);
+  }
 
   return mcclSuccess;
 }
@@ -1269,13 +1334,15 @@ mcclResult_t mcclTopoWidenLinks(mcclXmlNode** physNetNodes, int ndevs, mcclXmlNo
   return mcclSuccess;
 }
 
-mcclResult_t mcclTopoGetVNicParent(struct mcclXml* xml, mcclResult_t (*getProperties)(int, mcclNetProperties_t*), mcclNetVDeviceProps_t* vProps, mcclXmlNode** parent) {
+mcclResult_t mcclTopoGetVNicParent(struct mcclXml* xml, const char* tagName,
+                                  mcclResult_t (*getProperties)(int, mcclNetProperties_t*),
+                                  mcclNetVDeviceProps_t* vProps, mcclXmlNode** parent) {
   mcclNetProperties_t props[MCCL_NET_MAX_DEVS_PER_NIC];
   mcclXmlNode* physNetNodes[MCCL_NET_MAX_DEVS_PER_NIC];
   for (int i = 0; i < vProps->ndevs; i++) {
     MCCLCHECK(getProperties(vProps->devs[i], props + i));
     struct mcclXmlNode* physNetNode;
-    MCCLCHECK(xmlFindTagKv(xml, "net", &physNetNode, "name", props[i].name));
+    MCCLCHECK(xmlFindTagKv(xml, tagName, &physNetNode, "name", props[i].name));
     physNetNodes[i] = physNetNode;
     TRACE(MCCL_GRAPH, "Re-found physical mcclNet node %d %s", i,  props[i].name);
   }
@@ -1335,6 +1402,7 @@ out:
 }
 
 static mcclResult_t mcclTopoPopulateNics(mcclXml* xml, int startIndex, int endIndex, struct mcclTopoNetInfo* netInfo, int virtualNics) {
+  const char* tagName = netInfo->gin ? "gin" : "net";
   for (int n = startIndex; n < endIndex; n++) {
     mcclNetProperties_t props;
     MCCLCHECK(netInfo->getProperties(n, &props));
@@ -1342,13 +1410,13 @@ static mcclResult_t mcclTopoPopulateNics(mcclXml* xml, int startIndex, int endIn
     struct mcclXmlNode* parent = NULL;
     if (virtualNics) {
       struct mcclXmlNode* net = NULL;
-      MCCLCHECK(xmlFindTagKv(xml, "net", &net, "name", props.name));
+      MCCLCHECK(xmlFindTagKv(xml, tagName, &net, "name", props.name));
       // In the event of multithreaded use case, we need to re-discover the shared parent of the given devices for this vNIC
       // Only run this if the net doesn't exist locally - this may alter the XML state
-      if (net == NULL) MCCLCHECK(mcclTopoGetVNicParent(xml, netInfo->getProperties, &props.vProps, &parent));
+      if (net == NULL) MCCLCHECK(mcclTopoGetVNicParent(xml, tagName, netInfo->getProperties, &props.vProps, &parent));
     }
 
-    MCCLCHECK(mcclTopoFillNet(xml, props.pciPath, props.name, &netNode, parent));
+    MCCLCHECK(mcclTopoFillNetType(xml, tagName, props.pciPath, props.name, &netNode, parent));
 
     const char* colAttr;
     MCCLCHECK(xmlGetAttr(netNode, "coll", &colAttr));
@@ -1372,10 +1440,79 @@ static mcclResult_t mcclTopoPopulateNics(mcclXml* xml, int startIndex, int endIn
     const char* keepAttr;
     MCCLCHECK(xmlGetAttr(netNode, "coll", &colAttr));
     MCCLCHECK(xmlGetAttr(netNode, "keep", &keepAttr));
-    INFO(MCCL_GRAPH, "mcclTopoPopulateNics : Filled %s in topo with pciPath=%s keep=%s coll=%s",
-      props.name, props.pciPath, keepAttr, colAttr);
+    INFO(MCCL_GRAPH, "mcclTopoPopulateNics : Filled %s device %d '%s' in topo with pciPath=%s keep=%s coll=%s",
+      tagName, n, props.name, props.pciPath, keepAttr, colAttr);
   }
 
+  return mcclSuccess;
+}
+
+static mcclResult_t mcclTopoHideGinVnicMembers(mcclXml* xml, struct mcclTopoNetInfo* gin,
+                                               int nPhysicalDevs, int nDevs) {
+  for (int dev = nPhysicalDevs; dev < nDevs; dev++) {
+    mcclNetProperties_t vProps = {};
+    MCCLCHECK(gin->getProperties(dev, &vProps));
+    if (vProps.vProps.ndevs <= 1) {
+      WARN("TOPO/GIN : device %d follows virtual devices but has %d physical members",
+           dev, vProps.vProps.ndevs);
+      return mcclInternalError;
+    }
+    for (int member = 0; member < vProps.vProps.ndevs; member++) {
+      const int physicalDev = vProps.vProps.devs[member];
+      if (physicalDev < 0 || physicalDev >= nPhysicalDevs) {
+        WARN("TOPO/GIN : merged device %d has invalid physical member %d", dev, physicalDev);
+        return mcclInternalError;
+      }
+      mcclNetProperties_t physicalProps = {};
+      MCCLCHECK(gin->getProperties(physicalDev, &physicalProps));
+      mcclXmlNode* physicalGin = NULL;
+      MCCLCHECK(xmlFindTagKv(xml, "gin", &physicalGin, "name", physicalProps.name));
+      if (physicalGin == NULL) {
+        WARN("TOPO/GIN : could not find physical member %d '%s' of merged device %d",
+             physicalDev, physicalProps.name, dev);
+        return mcclInternalError;
+      }
+      // Match NCCL's plugin-view semantics: once a physical device belongs to
+      // a vNIC, only the logical vNIC participates in topology selection for
+      // that plugin. The XML node remains available while the vNIC's common
+      // parent is resolved, then normal topology trimming removes it.
+      MCCLCHECK(xmlSetAttrInt(physicalGin, "dev", -1));
+      MCCLCHECK(xmlSetAttrInt(physicalGin, "keep", 0));
+      INFO(MCCL_GRAPH,
+           "TOPO/GIN : hid physical device %d '%s' behind merged device %d '%s'",
+           physicalDev, physicalProps.name, dev, vProps.name);
+    }
+  }
+  return mcclSuccess;
+}
+
+mcclResult_t mcclTopoProcessGin(mcclXml* xml, struct mcclTopoNetInfo* gin) {
+  int nDevs = 0;
+  if (gin == nullptr || gin->devices == nullptr || gin->getProperties == nullptr) return mcclInvalidArgument;
+  MCCLCHECK(gin->devices(&nDevs));
+  if (nDevs <= 0) return mcclSuccess;
+
+  // IB exposes physical devices first and appends vNICs created by the NET
+  // topology pass. GDAKI exposes only singleton physical devices.
+  int nPhysicalDevs = nDevs;
+  for (int dev = 0; dev < nDevs; dev++) {
+    mcclNetProperties_t props = {};
+    MCCLCHECK(gin->getProperties(dev, &props));
+    if (props.vProps.ndevs > 1) {
+      nPhysicalDevs = dev;
+      break;
+    }
+    if (props.vProps.ndevs != 1) {
+      WARN("TOPO/GIN : physical device %d has invalid member count %d", dev, props.vProps.ndevs);
+      return mcclInternalError;
+    }
+  }
+
+  MCCLCHECK(mcclTopoPopulateNics(xml, 0, nPhysicalDevs, gin, /*virtualNics=*/false));
+  if (nPhysicalDevs < nDevs) {
+    MCCLCHECK(mcclTopoHideGinVnicMembers(xml, gin, nPhysicalDevs, nDevs));
+    MCCLCHECK(mcclTopoPopulateNics(xml, nPhysicalDevs, nDevs, gin, /*virtualNics=*/true));
+  }
   return mcclSuccess;
 }
 
@@ -1490,6 +1627,433 @@ static mcclResult_t mcclTopoEnhanceBondNic(struct mcclXml* xml) {
   return mcclSuccess;
 }
 
+struct mcclJingnengNic {
+  mcclXmlNode* net;
+  mcclXmlNode* nicPci;
+  const char* netName;
+  int netDev;
+  int localGpu;
+};
+
+static bool mcclTopoJingnengPciMatches(mcclXmlNode* node, const char* pciClass,
+                                       const char* vendor, const char* device) {
+  const char* value = nullptr;
+  if (node == nullptr || strcmp(node->name, "pci") != 0) return false;
+  if (xmlGetAttrStr(node, "class", &value) != mcclSuccess || value == nullptr ||
+      strcasecmp(value, pciClass) != 0) return false;
+  if (xmlGetAttrStr(node, "vendor", &value) != mcclSuccess || value == nullptr ||
+      strcasecmp(value, vendor) != 0) return false;
+  if (xmlGetAttrStr(node, "device", &value) != mcclSuccess || value == nullptr ||
+      strcasecmp(value, device) != 0) return false;
+  return true;
+}
+
+static mcclXmlNode* mcclTopoJingnengFirstPci(mcclXmlNode* node) {
+  while (node != nullptr && strcmp(node->name, "pci") != 0) node = node->parent;
+  return node;
+}
+
+static mcclXmlNode* mcclTopoJingnengSwitchParent(mcclXmlNode* node) {
+  mcclXmlNode* pci = mcclTopoJingnengFirstPci(node);
+  if (pci == nullptr || pci->parent == nullptr ||
+      strcmp(pci->parent->name, "pci") != 0) return nullptr;
+  return pci->parent;
+}
+
+static bool mcclTopoJingnengIsCandidateGpu(mcclXmlNode* node) {
+  return node != nullptr && strcmp(node->name, "gpu") == 0 &&
+         mcclTopoJingnengPciMatches(node->parent, "0x030200", "0x1ed5", "0x0400");
+}
+
+static bool mcclTopoJingnengIsCandidateNet(mcclXmlNode* node) {
+  if (node == nullptr || strcmp(node->name, "net") != 0 || node->parent == nullptr ||
+      strcmp(node->parent->name, "nic") != 0) return false;
+  if (!mcclTopoJingnengPciMatches(node->parent->parent, "0x020000", "0x15b3", "0x1021")) {
+    return false;
+  }
+  const char* gdr = nullptr;
+  const char* speed = nullptr;
+  xmlGetAttrStr(node, "gdr", &gdr);
+  xmlGetAttrStr(node, "speed", &speed);
+  return gdr != nullptr && atoi(gdr) == 1 && speed != nullptr && atol(speed) >= 400000;
+}
+
+static mcclResult_t mcclTopoJingnengCollectNode(
+    mcclXmlNode* node, mcclXmlNode** gpuNodes, int* gpuDevs,
+    mcclXmlNode** gpuByDev, int* gpuCount, mcclXmlNode** nicNets,
+    int* nicCount) {
+  if (mcclTopoJingnengIsCandidateGpu(node)) {
+    if (*gpuCount == MCCL_TOPO_MAX_NODES) return mcclInternalError;
+    int dev;
+    MCCLCHECK(xmlGetAttrInt(node, "dev", &dev));
+    if (dev < 0 || dev >= MCCL_TOPO_MAX_NODES || gpuByDev[dev] != nullptr) {
+      WARN("JINGNENG topology: invalid or duplicate GPU dev %d", dev);
+      return mcclInternalError;
+    }
+    gpuNodes[*gpuCount] = node;
+    gpuDevs[*gpuCount] = dev;
+    gpuByDev[dev] = node;
+    (*gpuCount)++;
+  } else if (mcclTopoJingnengIsCandidateNet(node)) {
+    if (*nicCount == MCCL_TOPO_MAX_NODES) return mcclInternalError;
+    nicNets[(*nicCount)++] = node;
+  }
+  for (int s = 0; s < node->nSubs; s++) {
+    MCCLCHECK(mcclTopoJingnengCollectNode(node->subs[s], gpuNodes, gpuDevs,
+                                         gpuByDev, gpuCount, nicNets, nicCount));
+  }
+  return mcclSuccess;
+}
+
+// Normalize the in-memory topology for the two Jingneng head boards. The
+// physical topology has one PCI-local GPU per CX-7 NIC; graph search needs the
+// measured two-GPU affinity groups to avoid selecting only GPU 0/1/6/7.
+static mcclResult_t mcclTopoAdaptJingneng(struct mcclXml* xml, bool* adapted = nullptr) {
+  if (adapted != nullptr) *adapted = false;
+  mcclXmlNode* gpuNodes[MCCL_TOPO_MAX_NODES] = {nullptr};
+  mcclXmlNode* gpuByDev[MCCL_TOPO_MAX_NODES] = {nullptr};
+  mcclXmlNode* nicNets[MCCL_TOPO_MAX_NODES] = {nullptr};
+  int gpuDevs[MCCL_TOPO_MAX_NODES] = {0};
+  int gpuCount = 0;
+  int nicCount = 0;
+
+  MCCLCHECK(mcclTopoJingnengCollectNode(xml->nodes, gpuNodes, gpuDevs, gpuByDev,
+                                       &gpuCount, nicNets, &nicCount));
+
+  if (nicCount == 0 || gpuCount != nicCount*2) {
+    INFO(MCCL_GRAPH|MCCL_ENV,
+         "JINGNENG topology: no matching layout (gpus=%d nics=%d), keeping physical topology",
+         gpuCount, nicCount);
+    return mcclSuccess;
+  }
+
+  mcclJingnengNic nics[MCCL_TOPO_MAX_NODES];
+  for (int n = 0; n < nicCount; n++) {
+    mcclXmlNode* switchParent = mcclTopoJingnengSwitchParent(nicNets[n]);
+    if (switchParent == nullptr) {
+      WARN("JINGNENG topology: NIC has no PCI switch parent");
+      return mcclSuccess;
+    }
+    nics[n].net = nicNets[n];
+    nics[n].nicPci = nicNets[n]->parent->parent;
+    MCCLCHECK(xmlGetAttrStr(nicNets[n], "name", &nics[n].netName));
+    MCCLCHECK(xmlGetAttrInt(nicNets[n], "dev", &nics[n].netDev));
+    nics[n].localGpu = -1;
+    int localCount = 0;
+    for (int g = 0; g < gpuCount; g++) {
+      if (mcclTopoJingnengSwitchParent(gpuNodes[g]) == switchParent) {
+        nics[n].localGpu = gpuDevs[g];
+        localCount++;
+      }
+    }
+    if (localCount != 1) {
+      INFO(MCCL_GRAPH|MCCL_ENV,
+           "JINGNENG topology: NIC dev=%d has %d direct GPUs, expected one before normalization",
+           nics[n].netDev, localCount);
+      return mcclSuccess;
+    }
+  }
+
+  std::sort(nics, nics + nicCount,
+            [](const mcclJingnengNic& a, const mcclJingnengNic& b) {
+              return a.localGpu < b.localGpu;
+            });
+
+  bool zte = true;
+  bool huaqin = (nicCount % 2) == 0;
+  int half = nicCount/2;
+  for (int i = 0; i < nicCount; i++) {
+    zte &= nics[i].localGpu == i*2;
+    int expected = i < half ? i : gpuCount-half+(i-half);
+    huaqin &= nics[i].localGpu == expected;
+  }
+  const char* head = zte ? "ZTE" : huaqin ? "HUAQIN" : nullptr;
+  if (head == nullptr) {
+    INFO(MCCL_GRAPH|MCCL_ENV,
+         "JINGNENG topology: local GPU signature is not a known Jingneng head, keeping physical topology");
+    return mcclSuccess;
+  }
+
+  bool localUsed[MCCL_TOPO_MAX_NODES] = {false};
+  for (int i = 0; i < nicCount; i++) {
+    if (nics[i].localGpu < 0 || nics[i].localGpu >= MCCL_TOPO_MAX_NODES) return mcclInternalError;
+    localUsed[nics[i].localGpu] = true;
+  }
+
+  int remaining[MCCL_TOPO_MAX_NODES] = {0};
+  int remainingCount = 0;
+  for (int g = 0; g < MCCL_TOPO_MAX_NODES; g++) {
+    if (gpuByDev[g] != nullptr && !localUsed[g]) remaining[remainingCount++] = g;
+  }
+  if (remainingCount != nicCount) {
+    WARN("JINGNENG topology: remaining GPU count %d does not match NIC count %d",
+         remainingCount, nicCount);
+    return mcclSuccess;
+  }
+
+  for (int i = 0; i < nicCount; i++) {
+    mcclXmlNode* extraGpuPci = gpuByDev[remaining[i]]->parent;
+    mcclXmlNode* targetParent = nics[i].nicPci->parent;
+    mcclXmlNode* sourceParent = extraGpuPci->parent;
+    if (targetParent == nullptr || sourceParent == nullptr ||
+        strcmp(targetParent->name, "pci") != 0) return mcclInternalError;
+    if (sourceParent != targetParent && targetParent->nSubs == MAX_SUBS) {
+      WARN("JINGNENG topology: target PCI switch has no room for GPU %d", remaining[i]);
+      return mcclSuccess;
+    }
+  }
+
+  for (int i = 0; i < nicCount; i++) {
+    mcclXmlNode* extraGpuPci = gpuByDev[remaining[i]]->parent;
+    mcclXmlNode* targetParent = nics[i].nicPci->parent;
+    mcclXmlNode* sourceParent = extraGpuPci->parent;
+    if (sourceParent != targetParent) {
+      MCCLCHECK(xmlMoveNode(xml, targetParent, extraGpuPci));
+      if (sourceParent->nSubs == 0) MCCLCHECK(xmlRemoveNode(sourceParent));
+    }
+    INFO(MCCL_GRAPH|MCCL_ENV,
+         "JINGNENG topology: detected %s head, NIC %s dev=%d -> GPUs %d,%d",
+         head, nics[i].netName, nics[i].netDev, nics[i].localGpu, remaining[i]);
+  }
+
+  if (adapted != nullptr) *adapted = true;
+  return mcclSuccess;
+}
+
+static bool mcclTopoJingnengReadSysHexAttr(const char* dirPath, const char* attrFile,
+                                           unsigned long* valueOut) {
+  char attrPath[PATH_MAX];
+  int n = snprintf(attrPath, sizeof(attrPath), "%s/%s", dirPath, attrFile);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(attrPath)) return false;
+  FILE* fp = fopen(attrPath, "r");
+  if (fp == nullptr) return false;
+  char buf[64] = {0};
+  bool ok = fgets(buf, sizeof(buf), fp) != nullptr;
+  fclose(fp);
+  if (!ok) return false;
+  char* end = nullptr;
+  errno = 0;
+  unsigned long val = strtoul(buf, &end, 0);
+  if (errno != 0 || end == buf) return false;
+  *valueOut = val;
+  return true;
+}
+
+static mcclResult_t mcclTopoJingnengCopyMissingGpuFromXml(
+    struct mcclXml* dstXml, struct mcclXmlNode* srcGpuPci, bool* addedAny) {
+  const char* gpuBusId = nullptr;
+  MCCLCHECK(xmlGetAttrStr(srcGpuPci, "busid", &gpuBusId));
+  struct mcclXmlNode* existingPci = nullptr;
+  MCCLCHECK(xmlFindTagKv(dstXml, "pci", &existingPci, "busid", gpuBusId));
+  if (existingPci != nullptr) return mcclSuccess;
+
+  struct mcclXmlNode* chain[MCCL_TOPO_XML_DEPTH_MAX];
+  int depth = 0;
+  for (struct mcclXmlNode* anc = srcGpuPci->parent;
+       anc != nullptr && strcmp(anc->name, "system") != 0;
+       anc = anc->parent) {
+    if (depth >= MCCL_TOPO_XML_DEPTH_MAX) return mcclInternalError;
+    chain[depth++] = anc;
+  }
+
+  struct mcclXmlNode* dstCur = nullptr;
+  MCCLCHECK(xmlFindTag(dstXml, "system", &dstCur));
+  if (dstCur == nullptr) return mcclInternalError;
+
+  for (int i = depth - 1; i >= 0; --i) {
+    struct mcclXmlNode* srcAnc = chain[i];
+    struct mcclXmlNode* dstNext = nullptr;
+    if (strcmp(srcAnc->name, "cpu") == 0) {
+      const char* numaId = nullptr;
+      MCCLCHECK(xmlGetAttrStr(srcAnc, "numaid", &numaId));
+      MCCLCHECK(xmlGetSubKv(dstCur, "cpu", &dstNext, "numaid", numaId));
+    } else if (strcmp(srcAnc->name, "pci") == 0) {
+      const char* ancBusId = nullptr;
+      MCCLCHECK(xmlGetAttrStr(srcAnc, "busid", &ancBusId));
+      MCCLCHECK(xmlFindTagKv(dstXml, "pci", &dstNext, "busid", ancBusId));
+    } else {
+      return mcclInternalError;
+    }
+
+    if (dstNext == nullptr) {
+      if (dstXml->maxIndex == dstXml->maxNodes || dstCur->nSubs == MAX_SUBS) {
+        return mcclInternalError;
+      }
+      dstNext = dstXml->nodes + dstXml->maxIndex++;
+      *dstNext = *srcAnc;
+      dstNext->parent = dstCur;
+      dstNext->nSubs = 0;
+      dstCur->subs[dstCur->nSubs++] = dstNext;
+    }
+    dstCur = dstNext;
+  }
+
+  MCCLCHECK(xmlAddTree(dstXml, dstCur, srcGpuPci));
+  struct mcclXmlNode* addedGpu = nullptr;
+  MCCLCHECK(xmlGetSub(dstCur->subs[dstCur->nSubs - 1], "gpu", &addedGpu));
+  if (addedGpu != nullptr) {
+    MCCLCHECK(xmlUnsetAttr(addedGpu, "rank"));
+    MCCLCHECK(xmlUnsetAttr(addedGpu, "keep"));
+  }
+  *addedAny = true;
+  return mcclSuccess;
+}
+
+static mcclResult_t mcclTopoJingnengBackfillFromXmlNode(
+    struct mcclXml* dstXml, struct mcclXmlNode* srcNode, bool* addedAny) {
+  if (srcNode == nullptr) return mcclSuccess;
+  if (mcclTopoJingnengIsCandidateGpu(srcNode)) {
+    MCCLCHECK(mcclTopoJingnengCopyMissingGpuFromXml(dstXml, srcNode->parent, addedAny));
+    return mcclSuccess;
+  }
+  for (int s = 0; s < srcNode->nSubs; ++s) {
+    MCCLCHECK(mcclTopoJingnengBackfillFromXmlNode(dstXml, srcNode->subs[s], addedAny));
+  }
+  return mcclSuccess;
+}
+
+static mcclResult_t mcclTopoJingnengMarkParticipatingKeep(struct mcclXmlNode* node) {
+  if (node == nullptr) return mcclSuccess;
+  if (strcmp(node->name, "gpu") == 0) {
+    int rankIdx = -1;
+    MCCLCHECK(xmlGetAttrIndex(node, "rank", &rankIdx));
+    if (rankIdx != -1) {
+      MCCLCHECK(xmlSetAttrInt(node, "keep", 1));
+    }
+  } else if (strcmp(node->name, "net") == 0 || strcmp(node->name, "gin") == 0) {
+    int devIdx = -1;
+    MCCLCHECK(xmlGetAttrIndex(node, "dev", &devIdx));
+    if (devIdx != -1) {
+      MCCLCHECK(xmlSetAttrInt(node, "keep", 1));
+    }
+  }
+  for (int s = 0; s < node->nSubs; ++s) {
+    MCCLCHECK(mcclTopoJingnengMarkParticipatingKeep(node->subs[s]));
+  }
+  return mcclSuccess;
+}
+
+// Run Jingneng detection and normalization after intra-node XML fusion:
+// 1. For full-node multi-process communicators (including one visible GPU per
+//    process via MUSA_VISIBLE_DEVICES), XML fusion has already gathered all
+//    participating local GPUs.
+// 2. For cross-node subset communicators (e.g. same-GPU PP with 1 local rank),
+//    temporarily backfill non-participating local physical GPUs (without rank),
+//    normalize the 8-GPU/4-NIC Jingneng head layout, and then trim the
+//    non-participating GPUs so only communicator ranks remain under their
+//    normalized NIC PCI switches.
+static mcclResult_t mcclTopoNormalizeJingnengPostFusion(
+    struct mcclXml* xml, const char* xmlTopoFile, bool* adapted,
+    const struct mcclXml* refFullXml = nullptr,
+    const char* sysPciDir = "/sys/bus/pci/devices") {
+  if (adapted != nullptr) *adapted = false;
+
+  mcclXmlNode* gpuNodes[MCCL_TOPO_MAX_NODES] = {nullptr};
+  mcclXmlNode* gpuByDev[MCCL_TOPO_MAX_NODES] = {nullptr};
+  mcclXmlNode* nicNets[MCCL_TOPO_MAX_NODES] = {nullptr};
+  int gpuDevs[MCCL_TOPO_MAX_NODES] = {0};
+  int gpuCount = 0;
+  int nicCount = 0;
+  MCCLCHECK(mcclTopoJingnengCollectNode(xml->nodes, gpuNodes, gpuDevs, gpuByDev,
+                                       &gpuCount, nicNets, &nicCount));
+
+  bool addedTemporaryGpus = false;
+  if (nicCount > 0 && gpuCount < nicCount * 2) {
+    if (refFullXml != nullptr) {
+      MCCLCHECK(mcclTopoJingnengBackfillFromXmlNode(
+          xml, const_cast<mcclXmlNode*>(refFullXml->nodes), &addedTemporaryGpus));
+    } else if (xmlTopoFile != nullptr) {
+      struct mcclXml* fileXml = nullptr;
+      MCCLCHECK(xmlAlloc(&fileXml, MCCL_TOPO_XML_MAX_NODES));
+      mcclResult_t loadRet = mcclTopoGetXmlFromFile(xmlTopoFile, fileXml, 1);
+      if (loadRet == mcclSuccess && fileXml->maxIndex > 0) {
+        struct mcclXmlNode* cpuNode = nullptr;
+        loadRet = xmlFindTag(fileXml, "cpu", &cpuNode);
+        while (loadRet == mcclSuccess && cpuNode != nullptr) {
+          loadRet = xmlSetAttrLong(cpuNode, "host_hash", getHostHash());
+          if (loadRet == mcclSuccess) {
+            loadRet = xmlFindNextTag(fileXml, "cpu", cpuNode, &cpuNode);
+          }
+        }
+        if (loadRet == mcclSuccess) {
+          loadRet = mcclTopoJingnengBackfillFromXmlNode(xml, fileXml->nodes, &addedTemporaryGpus);
+        }
+      }
+      free(fileXml);
+      MCCLCHECK(loadRet);
+    } else {
+      int localGpuCount = 0;
+      if (musaGetDeviceCount(&localGpuCount) == musaSuccess) {
+        for (int d = 0; d < localGpuCount; ++d) {
+          int64_t busId64 = 0;
+          char busIdStr[MTML_DEVICE_PCI_BUS_ID_BUFFER_SIZE];
+          if (getBusId(d, &busId64) != mcclSuccess) continue;
+          MCCLCHECK(int64ToBusId(busId64, busIdStr));
+          struct mcclXmlNode* existingPci = nullptr;
+          MCCLCHECK(xmlFindTagKv(xml, "pci", &existingPci, "busid", busIdStr));
+          if (existingPci != nullptr) continue;
+          struct mcclXmlNode* gpuNode = nullptr;
+          MCCLCHECK(mcclTopoFillGpu(xml, busIdStr, &gpuNode));
+          addedTemporaryGpus = true;
+        }
+      }
+
+      memset(gpuNodes, 0, sizeof(gpuNodes));
+      memset(gpuByDev, 0, sizeof(gpuByDev));
+      memset(nicNets, 0, sizeof(nicNets));
+      gpuCount = 0;
+      nicCount = 0;
+      MCCLCHECK(mcclTopoJingnengCollectNode(xml->nodes, gpuNodes, gpuDevs, gpuByDev,
+                                           &gpuCount, nicNets, &nicCount));
+
+      // Fallback to sysfs PCI scan when MUSA_VISIBLE_DEVICES hides local GPUs
+      // from musaGetDeviceCount() in a cross-node subset communicator (e.g. PP).
+      if (nicCount > 0 && gpuCount < nicCount * 2 && sysPciDir != nullptr) {
+        DIR* dir = opendir(sysPciDir);
+        if (dir != nullptr) {
+          struct dirent* entry = nullptr;
+          while ((entry = readdir(dir)) != nullptr) {
+            if (entry->d_name[0] == '.') continue;
+            char devDir[PATH_MAX];
+            int n = snprintf(devDir, sizeof(devDir), "%s/%s", sysPciDir, entry->d_name);
+            if (n <= 0 || static_cast<size_t>(n) >= sizeof(devDir)) continue;
+            unsigned long pciClass = 0, vendor = 0, device = 0;
+            if (!mcclTopoJingnengReadSysHexAttr(devDir, "class", &pciClass) ||
+                !mcclTopoJingnengReadSysHexAttr(devDir, "vendor", &vendor) ||
+                !mcclTopoJingnengReadSysHexAttr(devDir, "device", &device)) {
+              continue;
+            }
+            if (pciClass != 0x030200UL || vendor != 0x1ed5UL || device != 0x0400UL) continue;
+            int64_t busId64 = 0;
+            char busIdStr[MTML_DEVICE_PCI_BUS_ID_BUFFER_SIZE];
+            if (busIdToInt64(entry->d_name, &busId64) != mcclSuccess) continue;
+            MCCLCHECK(int64ToBusId(busId64, busIdStr));
+            struct mcclXmlNode* existingPci = nullptr;
+            MCCLCHECK(xmlFindTagKv(xml, "pci", &existingPci, "busid", busIdStr));
+            if (existingPci != nullptr) continue;
+            mtmlDevice_t probeDev = nullptr;
+            if (mcclMtmlDeviceGetHandleByPciBusId(busIdStr, &probeDev) != mcclSuccess) continue;
+            struct mcclXmlNode* gpuNode = nullptr;
+            if (mcclTopoFillGpu(xml, busIdStr, &gpuNode) == mcclSuccess) {
+              addedTemporaryGpus = true;
+            }
+          }
+          closedir(dir);
+        }
+      }
+    }
+  }
+
+  MCCLCHECK(mcclTopoAdaptJingneng(xml, adapted));
+
+  if (addedTemporaryGpus) {
+    MCCLCHECK(mcclTopoJingnengMarkParticipatingKeep(xml->nodes));
+    MCCLCHECK(mcclTopoTrimXml(xml));
+  }
+
+  return mcclSuccess;
+}
+
 
 mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** system, const char* dumpXmlFile) {
   mcclResult_t ret = mcclSuccess;
@@ -1499,6 +2063,8 @@ mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** sy
   struct mcclXml* rankXml;
   int localRank = -1, nLocalRanks = 0;
   struct mcclTopoNetInfo netInfo = {0};
+  const int topoEnhance = mcclParamTopoEnhance();
+  bool useJingnengNetTopology = false;
   MCCLCHECK(xmlAlloc(&xml, MCCL_TOPO_XML_MAX_NODES));
   const char* xmlTopoFile = mcclGetEnv("MCCL_TOPO_FILE");
   if (xmlTopoFile) {
@@ -1506,7 +2072,7 @@ mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** sy
     MCCLCHECKGOTO(mcclTopoGetXmlFromFile(xmlTopoFile, xml, 1), ret, fail);
   } else {
     // Try default XML topology location
-    MCCLCHECKGOTO(mcclTopoGetXmlFromFile("/var/run/moore threads-topologyd/virtualTopology.xml", xml, 0), ret, fail);
+    MCCLCHECKGOTO(mcclTopoGetXmlFromFile("/var/run/mthreads-topologyd/virtualTopology.xml", xml, 0), ret, fail);
   }
   // Fixup the cpu's host_hashes.
   struct mcclXmlNode* node;
@@ -1525,6 +2091,19 @@ mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** sy
   }
 
   MCCLCHECKGOTO(mcclTopoRefreshBcmP2pLinks(), ret, fail);
+
+  // Jingneng GPU-NIC normalization is needed for cross-node communicators,
+  // but it must not rewrite the physical topology used by single-node groups.
+  topoEnhanceJingnengActive = false;
+  if (topoEnhance == 3) {
+    const auto localHost = comm->peerInfo[comm->rank].hostHash;
+    for (int r = 0; r < comm->nRanks; ++r) {
+      if (comm->peerInfo[r].hostHash != localHost) {
+        useJingnengNetTopology = true;
+        break;
+      }
+    }
+  }
 
   // Detect only the GPU managed by this process.  We'll get any others through XML fusion.
   char busId[MTML_DEVICE_PCI_BUS_ID_BUFFER_SIZE];
@@ -1556,6 +2135,7 @@ mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** sy
       }
 
       netInfo.coll = 0;
+      netInfo.gin = 0;
       netInfo.netPluginIndex = comm->netPluginIndex;
       netInfo.dmaBufSupport = comm->dmaBufSupport;
       netInfo.getDevCount = mcclNetGetDevCount;
@@ -1566,6 +2146,17 @@ mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** sy
       netInfo.devices = comm->mcclNet->devices;
       MCCLCHECK(mcclTopoGetFusionEnv(&netInfo.mergeLevel, &netInfo.forceMerge));
       MCCLCHECKGOTO(mcclTopoProcessNet(xml, dumpXmlFile, &netInfo), ret, fail);
+
+      if (comm->sharedRes->ginState.mcclGin != nullptr &&
+          comm->sharedRes->ginState.mcclGin->devices != nullptr &&
+          comm->sharedRes->ginState.mcclGin->getProperties != nullptr) {
+        netInfo = {};
+        netInfo.gin = 1;
+        netInfo.name = comm->sharedRes->ginState.mcclGin->name;
+        netInfo.getProperties = comm->sharedRes->ginState.mcclGin->getProperties;
+        netInfo.devices = comm->sharedRes->ginState.mcclGin->devices;
+        MCCLCHECKGOTO(mcclTopoProcessGin(xml, &netInfo), ret, fail);
+      }
   }
 
   // Remove XML branches which don't have a node with keep="1" (typically when importing a topology)
@@ -1609,9 +2200,12 @@ mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** sy
     MCCLCHECKGOTO(mcclTopoConvertXml(peerXml, (uintptr_t)peerXml->nodes, 0), ret, fail);
     MCCLCHECKGOTO(mcclTopoFuseXml(xml, peerXml), ret, fail);
   }
-  if (mcclParamTopoEnhance() == 1)
-  {
+  if (mcclParamTopoEnhance() == 1) {
     MCCLCHECKGOTO(mcclTopoEnhanceBondNic(xml), ret, fail);
+  } else if (useJingnengNetTopology) {
+    bool jingnengAdapted = false;
+    MCCLCHECKGOTO(mcclTopoNormalizeJingnengPostFusion(xml, xmlTopoFile, &jingnengAdapted), ret, fail);
+    topoEnhanceJingnengActive = jingnengAdapted;
   }
 
   if (dumpXmlFile && comm->rank == mcclParamTopoDumpFileRank()) {
@@ -1623,6 +2217,7 @@ mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** sy
   if (dumpXmlFile == NULL) MCCLCHECKGOTO(mcclTopoGetSystemFromXml(xml, system, getHostHash()), ret, fail);
 
 exit:
+  topoEnhanceJingnengActive = false;
   if (!comm->MNMTL && localRanks) free(localRanks);
   if (mem) free(mem);
   free(xml);
@@ -1768,6 +2363,46 @@ mcclResult_t mcclTopoGetLocalNets(struct mcclTopoSystem* system, int rank, int64
   }
   // Convert index to ids
   for (int n=0; n<*localNetCount; n++) localNets[n] = system->nodes[NET].nodes[localNetIndexes[n]].id;
+  return mcclSuccess;
+}
+
+mcclResult_t mcclTopoGetLocalGinDev(struct mcclTopoSystem* system, int rank, int channelId, int* dev) {
+  int gpu;
+  MCCLCHECK(mcclTopoRankToIndex(system, rank, &gpu, /*showWarn=*/true));
+
+  int localGins[MCCL_TOPO_MAX_NODES];
+  int localGinCount = 0;
+  MCCLCHECK(mcclTopoGetLocal(system, GPU, gpu, GIN, localGins, &localGinCount, NULL));
+  if (localGinCount == 0) {
+    WARN("Could not find any local path from gpu %d to GIN device.", gpu);
+    return mcclInternalError;
+  }
+
+  // Keep GIN selection independent from NET virtual-device ordering. The
+  // channel number only rotates over equally local devices in the GIN plugin
+  // namespace.
+  int gin = system->nodes[GPU].nodes[gpu].gpu.dev;
+  if (isPow2(localGinCount)) gin = mirrorBits(gin, localGinCount);
+  gin += channelId;
+  *dev = system->nodes[GIN].nodes[localGins[gin % localGinCount]].net.dev;
+  return mcclSuccess;
+}
+
+mcclResult_t mcclTopoGetLocalGinDevs(struct mcclComm* comm, int* localGinDevs, int* localGinCount) {
+  *localGinCount = 0;
+  for (int c=0; c<MCCL_TOPO_MAX_NODES; c++) {
+    MCCLCHECK(mcclTopoGetLocalGinDev(comm->topo, comm->rank, c, localGinDevs+c));
+    if (c > 0 && localGinDevs[c] == localGinDevs[0]) {
+      *localGinCount = c;
+      break;
+    }
+  }
+  if (*localGinCount == 0) *localGinCount = MCCL_TOPO_MAX_NODES;
+
+  for (int c=0; c<*localGinCount; c++) {
+    INFO(MCCL_GRAPH, "TOPO/GIN : rank %d local device %d pluginDev=%d",
+         comm->rank, c, localGinDevs[c]);
+  }
   return mcclSuccess;
 }
 

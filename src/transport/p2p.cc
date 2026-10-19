@@ -11,6 +11,7 @@
  *************************************************************************/
 
 #include "comm.h"
+#include "channel.h"
 #include "graph.h"
 #include "utils.h"
 #include "shmutils.h"
@@ -81,6 +82,7 @@ struct p2pShmProxyInfo {
 static_assert(sizeof(p2pConnectInfo) <= CONNECT_SIZE, "P2P Connect info is too large");
 
 struct p2pResources {
+  int simpleBufferSize;
   enum p2pType type;
   union {
     struct mcclSendMem* sendDevMem;
@@ -227,6 +229,21 @@ mcclResult_t mcclP2pAllocateShareableBuffer(size_t size, int refcount, mcclIpcDe
     // muMem API support
     MUmemGenericAllocationHandle handle;
     MCCLCHECK(mcclMuMemAlloc(ptr, &handle, type, size));
+    // Peers poll counters in this buffer. Initialize them before sharing it.
+    musaStream_t stream;
+    mcclResult_t ret = mcclSuccess;
+    MUSACHECKGOTO(musaStreamCreateWithFlags(&stream, musaStreamNonBlocking), ret, failZero);
+    MUSACHECKGOTO(musaMemsetAsync(*ptr, 0, size, stream), ret, destroyZeroStream);
+    MUSACHECKGOTO(musaStreamSynchronize(stream), ret, destroyZeroStream);
+  destroyZeroStream:
+    MUSACHECKGOTO(musaStreamDestroy(stream), ret, failZero);
+  failZero:
+    if (ret != mcclSuccess) {
+      mcclMuMemFree(*ptr);
+      *ptr = nullptr;
+      return ret;
+    }
+
     if (type == MU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
       // Return the native muMem handle for later Export/Import via UDS
       memcpy(&ipcDesc->muDesc.data, &handle, sizeof(handle));
@@ -369,12 +386,38 @@ static mcclResult_t p2pMap(struct mcclComm *comm, struct mcclProxyConnector* pro
 }
 
 /* Send: Create and return connect structures for this peer to connect to me */
+// Dense AllToAll reserves its larger FIFO only on the first four parts of each
+// peer. Other P2P primitives and extra parts keep the normal SIMPLE buffer.
+static int p2pSimpleFifoSize(struct mcclComm* comm, int channelId, int peer, bool send) {
+  int size = comm->buffSizes[MCCL_PROTO_SIMPLE];
+  // Connector storage is owned by sharedRes and may be created by any split
+  // comm. Read the owner's geometry so the first operation after a split uses
+  // the same FIFO size as the owner's AllToAll work chunk.
+  int alltoallFifoSize = comm->sharedRes->tpP2pAlltoallBufferSize;
+  if (alltoallFifoSize <= size) return size;
+  for (int round = 0; round < comm->nRanks; round++) {
+    int rank = send ? comm->p2pSchedule[round].sendRank : comm->p2pSchedule[round].recvRank;
+    if (rank != peer) continue;
+    int base = mcclP2pChannelBaseForRound(comm, round);
+    for (int part = 0; part < std::min(4, comm->p2pnChannelsPerPeer); part++) {
+      if (mcclP2pChannelForPart(comm->p2pnChannels, base, part) == channelId)
+        return alltoallFifoSize;
+    }
+    break;
+  }
+  return size;
+}
+
 mcclResult_t p2pSendSetup(struct mcclComm* comm, struct mcclTopoGraph* graph, struct mcclPeerInfo* myInfo, struct mcclPeerInfo* peerInfo,
     struct mcclConnect* connectInfo, struct mcclConnector* send, int channelId, int connIndex) {
   struct p2pResources* resources;
   struct mcclP2pRequest req;
   MCCLCHECK(mcclCalloc(&resources, 1));
   send->transportResources = resources;
+  resources->simpleBufferSize = comm->buffSizes[MCCL_PROTO_SIMPLE];
+  if (connIndex == 1 && graph == nullptr && !useMemcpy) {
+    resources->simpleBufferSize = p2pSimpleFifoSize(comm, channelId, peerInfo->rank, true);
+  }
   int useRead, intermediateRank;
   MCCLCHECK(p2pGetInfo(comm, myInfo, peerInfo, &useRead, &intermediateRank));
   if (useMemcpy) useRead = 0;
@@ -388,7 +431,9 @@ mcclResult_t p2pSendSetup(struct mcclComm* comm, struct mcclTopoGraph* graph, st
 
   int sendSize = sizeof(struct mcclSendMem);
   // For P2P Read the SIMPLE buffer is tagged on the end of the mcclSendMem structure
-  if (info->read) sendSize += comm->buffSizes[MCCL_PROTO_SIMPLE];
+  // Use the per-connection size so the AllToAll FIFO override is reflected in
+  // the shared send-memory allocation and connector layout.
+  if (info->read) sendSize += resources->simpleBufferSize;
   ALIGN_SIZE(sendSize, MUSA_IPC_MIN);
 
   if (intermediateRank == -1) {
@@ -445,6 +490,10 @@ mcclResult_t p2pRecvSetup(struct mcclComm* comm, struct mcclTopoGraph* graph, st
   struct mcclP2pRequest req;
   MCCLCHECK(mcclCalloc(&resources, 1));
   recv->transportResources = resources;
+  resources->simpleBufferSize = comm->buffSizes[MCCL_PROTO_SIMPLE];
+  if (connIndex == 1 && graph == nullptr && !useMemcpy) {
+    resources->simpleBufferSize = p2pSimpleFifoSize(comm, channelId, peerInfo->rank, false);
+  }
   int useRead, intermediateRank;
   MCCLCHECK(p2pGetInfo(comm, myInfo, peerInfo, &useRead, &intermediateRank));
 
@@ -456,7 +505,7 @@ mcclResult_t p2pRecvSetup(struct mcclComm* comm, struct mcclTopoGraph* graph, st
 
   int recvSize = sizeof(struct mcclRecvMem);
   // For P2P Read the SIMPLE buffer is tagged on the end of the mcclSendMem structure
-  for (int p=0; p<MCCL_NUM_PROTOCOLS; p++) if (!(info->read && p == MCCL_PROTO_SIMPLE)) recvSize += comm->buffSizes[p];
+  for (int p=0; p<MCCL_NUM_PROTOCOLS; p++) if (!(info->read && p == MCCL_PROTO_SIMPLE)) recvSize += p == MCCL_PROTO_SIMPLE ? resources->simpleBufferSize : comm->buffSizes[p];
   ALIGN_SIZE(recvSize, MUSA_IPC_MIN);
 
   if (intermediateRank == -1) {
@@ -510,10 +559,10 @@ static mcclResult_t p2pSendConnect(struct mcclComm* comm, struct mcclConnect* co
       send->conn.buffs[p] = (char*)(resources->sendDevMem+1);
     } else {
       send->conn.buffs[p] = buff;
-      buff += comm->buffSizes[p];
+      buff += p == MCCL_PROTO_SIMPLE ? resources->simpleBufferSize : comm->buffSizes[p];
     }
   }
-  send->conn.stepSize = comm->buffSizes[MCCL_PROTO_SIMPLE]/MCCL_STEPS;
+  send->conn.stepSize = resources->simpleBufferSize/MCCL_STEPS;
 
   if (useMemcpy) {
     send->conn.tail = &resources->proxyInfo.ceRecvMem->tail;
@@ -556,7 +605,7 @@ mcclResult_t p2pRecvConnect(struct mcclComm* comm, struct mcclConnect* connectIn
     recv->conn.ptrExchange = &remDevMem->ptrExchange;
     recv->conn.redOpArgExchange = remDevMem->redOpArgExchange;
   }
-  recv->conn.stepSize = comm->buffSizes[MCCL_PROTO_SIMPLE]/MCCL_STEPS;
+  recv->conn.stepSize = resources->simpleBufferSize/MCCL_STEPS;
 
   char* buff = (char*)(resources->recvDevMem+1);
   for (int p=0; p<MCCL_NUM_PROTOCOLS; p++) {
@@ -566,7 +615,7 @@ mcclResult_t p2pRecvConnect(struct mcclComm* comm, struct mcclConnect* connectIn
       recv->conn.buffs[p] = (char*)(remDevMem+1);
     } else {
       recv->conn.buffs[p] = buff;
-      buff += comm->buffSizes[p];
+      buff += p == MCCL_PROTO_SIMPLE ? resources->simpleBufferSize : comm->buffSizes[p];
     }
   }
   return mcclSuccess;
@@ -581,7 +630,7 @@ mcclResult_t p2pSendFree(struct mcclConnector* send) {
         if (resources->sendMemSameProc) {
           MCCLCHECK(mcclMuMemFreeAddr(resources->sendMemIpc));
         } else {
-          MCCLCHECK(mcclMusaFree(resources->sendMemIpc));
+          MCCLCHECK(mcclMuMemFree(resources->sendMemIpc));
         }
       }
 
@@ -589,7 +638,7 @@ mcclResult_t p2pSendFree(struct mcclConnector* send) {
         if (resources->recvMemSameProc) {
           MCCLCHECK(mcclMuMemFreeAddr(resources->recvMemIpc));
         } else {
-          MCCLCHECK(mcclMusaFree(resources->recvMemIpc));
+          MCCLCHECK(mcclMuMemFree(resources->recvMemIpc));
         }
       }
     }
@@ -611,7 +660,7 @@ mcclResult_t p2pRecvFree(struct mcclConnector* recv) {
         if (resources->sendMemSameProc) {
           MCCLCHECK(mcclMuMemFreeAddr(resources->sendMemIpc));
         } else {
-          MCCLCHECK(mcclMusaFree(resources->sendMemIpc));
+          MCCLCHECK(mcclMuMemFree(resources->sendMemIpc));
         }
       }
 
@@ -619,7 +668,7 @@ mcclResult_t p2pRecvFree(struct mcclConnector* recv) {
         if (resources->recvMemSameProc) {
           MCCLCHECK(mcclMuMemFreeAddr(resources->recvMemIpc));
         } else {
-          MCCLCHECK(mcclMusaFree(resources->recvMemIpc));
+          MCCLCHECK(mcclMuMemFree(resources->recvMemIpc));
         }
       }
     }
@@ -731,7 +780,7 @@ static mcclResult_t p2pSendProxyFree(struct mcclProxyConnection* connection, str
       if (proxyInfo) {
         struct mcclP2pBuff *p2pBuff = &proxyInfo->p2pBuff;
         mcclP2pFreeShareableBuffer(&p2pBuff->ipcDesc);
-        mcclMusaFree(p2pBuff->directPtr);
+        mcclMuMemFree(p2pBuff->directPtr);
         free(proxyInfo);
       }
     } else {
@@ -748,7 +797,7 @@ static mcclResult_t p2pRecvProxyFree(struct mcclProxyConnection* connection, str
     if (proxyInfo) {
       struct mcclP2pBuff *p2pBuff = &proxyInfo->p2pBuff;
       mcclP2pFreeShareableBuffer(&p2pBuff->ipcDesc);
-      mcclMusaFree(p2pBuff->directPtr);
+      mcclMuMemFree(p2pBuff->directPtr);
       free(proxyInfo);
     }
   } else {

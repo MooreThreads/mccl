@@ -353,7 +353,7 @@ mcclResult_t mcclMtmlDeviceGetMtLinkCapability(mtmlDevice_t device, unsigned int
 mcclResult_t mcclMtmlDeviceGetMusaComputeCapability(mtmlDevice_t device, int* major, int* minor);
 mcclResult_t mcclMtmlDeviceGetP2PStatus(mtmlDevice_t device1, mtmlDevice_t device2, mtmlGpuP2PCapsIndex_t p2pIndex, mtmlGpuP2PStatus_t* p2pStatus);
 mcclResult_t mcclMtmlDeviceGetFieldValues(mtmlDevice_t device, int valuesCount, mtmlFieldValue_t *values);
-mcclResult_t mcclMtmlDeviceGetGpuFabricInfoV(mtmlDevice_t device, mtmlGpuFabricInfoV_t *gpuFabricInfo);
+mcclResult_t mcclMtmlDeviceGetGpuFabricInfoV(mtmlDevice_t device, mtmlGpuFabricInfoV_t* gpuFabricInfo, const char* pciBusId = nullptr);
 mcclResult_t mcclMtmlDeviceGetPlatformInfo(mtmlDevice_t device, mtmlPlatformInfo_t *plaformInfo);
 mcclResult_t mcclMtmlGetCCStatus(struct mcclMtmlCCStatus *status);
 

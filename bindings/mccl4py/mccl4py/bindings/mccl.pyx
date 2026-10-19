@@ -19,6 +19,7 @@ from enum import IntEnum as _IntEnum
 
 
 from libc.stdlib cimport calloc, free, malloc
+from libc.limits cimport INT_MIN
 from cython cimport view
 cimport cpython.buffer
 cimport cpython.memoryview
@@ -210,8 +211,8 @@ cdef class UniqueId:
 cdef _get_config_dtype_offsets():
     cdef mcclConfig_t pod = mcclConfig_t()
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'version', 'blocking', 'cga_cluster_size', 'min_ctas', 'max_ctas', 'net_name', 'split_share', 'traffic_class', 'comm_name', 'collnet_enable', 'cta_policy', 'shrink_share', 'nvls_ctas', 'n_channels_per_net_peer', 'nvlink_centric_sched', 'graph_usage_mode', 'num_rma_ctx', 'max_p2p_peers'],
-        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.intp, _numpy.int32, _numpy.int32, _numpy.intp, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32],
+        'names': ['size_', 'magic', 'version', 'blocking', 'cga_cluster_size', 'min_ctas', 'max_ctas', 'net_name', 'split_share', 'traffic_class', 'comm_name', 'collnet_enable', 'cta_policy', 'shrink_share', 'nvls_ctas', 'n_channels_per_net_peer', 'nvlink_centric_sched', 'graph_usage_mode', 'num_rma_ctx', 'max_p2p_peers', 'graph_stream_ordering', 'launch_order_implicit', 'num_rma_sig', 'rma_eager_init', 'host_cft_mode', 'mtls_host_mode'],
+        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.intp, _numpy.int32, _numpy.int32, _numpy.intp, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
@@ -233,6 +234,12 @@ cdef _get_config_dtype_offsets():
             (<intptr_t>&(pod.graphUsageMode)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.numRmaCtx)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.maxP2pPeers)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.graphStreamOrdering)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.launchOrderImplicit)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.numRmaSig)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.rmaEagerInit)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.hostCftMode)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.mtlsHostMode)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(mcclConfig_t),
     })
@@ -240,7 +247,7 @@ cdef _get_config_dtype_offsets():
 config_dtype = _get_config_dtype_offsets()
 
 cdef class Config:
-    """Empty-initialize an instance of `mcclConfig_t`.
+    """Initialize an instance with `MCCL_CONFIG_INITIALIZER`.
 
 
     .. seealso:: `mcclConfig_t`
@@ -256,6 +263,32 @@ cdef class Config:
         self._ptr = <mcclConfig_t *>calloc(1, sizeof(mcclConfig_t))
         if self._ptr == NULL:
             raise MemoryError("Error allocating Config")
+        # This binding declares its own C structs; keep this in sync with
+        # MCCL_CONFIG_INITIALIZER, including the schema (not runtime) version.
+        self._ptr[0].size = sizeof(mcclConfig_t)
+        self._ptr[0].magic = 0xcafebeef
+        self._ptr[0].version = 23203
+        self._ptr[0].blocking = INT_MIN
+        self._ptr[0].cgaClusterSize = INT_MIN
+        self._ptr[0].minCTAs = INT_MIN
+        self._ptr[0].maxCTAs = INT_MIN
+        self._ptr[0].splitShare = INT_MIN
+        self._ptr[0].trafficClass = INT_MIN
+        self._ptr[0].collnetEnable = INT_MIN
+        self._ptr[0].CTAPolicy = INT_MIN
+        self._ptr[0].shrinkShare = INT_MIN
+        self._ptr[0].nvlsCTAs = INT_MIN
+        self._ptr[0].nChannelsPerNetPeer = INT_MIN
+        self._ptr[0].nvlinkCentricSched = INT_MIN
+        self._ptr[0].graphUsageMode = INT_MIN
+        self._ptr[0].numRmaCtx = INT_MIN
+        self._ptr[0].maxP2pPeers = INT_MIN
+        self._ptr[0].graphStreamOrdering = INT_MIN
+        self._ptr[0].launchOrderImplicit = INT_MIN
+        self._ptr[0].numRmaSig = INT_MIN
+        self._ptr[0].rmaEagerInit = INT_MIN
+        self._ptr[0].hostCftMode = INT_MIN
+        self._ptr[0].mtlsHostMode = INT_MIN
         self._owner = None
         self._owned = True
         self._readonly = False
@@ -951,8 +984,8 @@ cdef class WaitSignalDesc:
 cdef _get_comm_properties_dtype_offsets():
     cdef mcclCommProperties_t pod = mcclCommProperties_t()
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'version', 'rank', 'n_ranks', 'cuda_dev', 'nvml_dev', 'device_api_support', 'multimem_support', 'gin_type', 'n_lsa_teams', 'host_rma_support', 'railed_gin_type'],
-        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.uint8, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.int32],
+        'names': ['size_', 'magic', 'version', 'rank', 'n_ranks', 'cuda_dev', 'nvml_dev', 'device_api_support', 'multimem_support', 'gin_type', 'n_lsa_teams', 'host_rma_support', 'railed_gin_type', 'gin_supports_strong_signals', 'gin_supports_va_signals', 'gin_supports_custom_stride', 'gin_backend_version', 'gin_rank_stride', 'gin_flushes_all_puts_on_any_signal', 'gin_supports_cft'],
+        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.uint8, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
@@ -967,6 +1000,13 @@ cdef _get_comm_properties_dtype_offsets():
             (<intptr_t>&(pod.nLsaTeams)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.hostRmaSupport)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.railedGinType)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginSupportsStrongSignals)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginSupportsVASignals)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginSupportsCustomStride)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginBackendVersion)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginRankStride)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginFlushesAllPutsOnAnySignal)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginSupportsCFT)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(mcclCommProperties_t),
     })
@@ -1183,6 +1223,83 @@ cdef class CommProperties:
         if self._readonly:
             raise ValueError("This CommProperties instance is read-only")
         self._ptr[0].railedGinType = <mcclGinType_t><int>val
+
+    @property
+    def gin_supports_strong_signals(self):
+        """int: """
+        return self._ptr[0].ginSupportsStrongSignals
+
+    @gin_supports_strong_signals.setter
+    def gin_supports_strong_signals(self, val):
+        if self._readonly:
+            raise ValueError("This CommProperties instance is read-only")
+        self._ptr[0].ginSupportsStrongSignals = val
+
+    @property
+    def gin_supports_va_signals(self):
+        """int: """
+        return self._ptr[0].ginSupportsVASignals
+
+    @gin_supports_va_signals.setter
+    def gin_supports_va_signals(self, val):
+        if self._readonly:
+            raise ValueError("This CommProperties instance is read-only")
+        self._ptr[0].ginSupportsVASignals = val
+
+    @property
+    def gin_supports_custom_stride(self):
+        """int: """
+        return self._ptr[0].ginSupportsCustomStride
+
+    @gin_supports_custom_stride.setter
+    def gin_supports_custom_stride(self, val):
+        if self._readonly:
+            raise ValueError("This CommProperties instance is read-only")
+        self._ptr[0].ginSupportsCustomStride = val
+
+    @property
+    def gin_backend_version(self):
+        """int: """
+        return self._ptr[0].ginBackendVersion
+
+    @gin_backend_version.setter
+    def gin_backend_version(self, val):
+        if self._readonly:
+            raise ValueError("This CommProperties instance is read-only")
+        self._ptr[0].ginBackendVersion = val
+
+    @property
+    def gin_rank_stride(self):
+        """int: """
+        return self._ptr[0].ginRankStride
+
+    @gin_rank_stride.setter
+    def gin_rank_stride(self, val):
+        if self._readonly:
+            raise ValueError("This CommProperties instance is read-only")
+        self._ptr[0].ginRankStride = val
+
+    @property
+    def gin_flushes_all_puts_on_any_signal(self):
+        """int: """
+        return self._ptr[0].ginFlushesAllPutsOnAnySignal
+
+    @gin_flushes_all_puts_on_any_signal.setter
+    def gin_flushes_all_puts_on_any_signal(self, val):
+        if self._readonly:
+            raise ValueError("This CommProperties instance is read-only")
+        self._ptr[0].ginFlushesAllPutsOnAnySignal = val
+
+    @property
+    def gin_supports_cft(self):
+        """int: """
+        return self._ptr[0].ginSupportsCFT
+
+    @gin_supports_cft.setter
+    def gin_supports_cft(self, val):
+        if self._readonly:
+            raise ValueError("This CommProperties instance is read-only")
+        self._ptr[0].ginSupportsCFT = val
 
     def __getstate__(self):
         raise pickle.PicklingError("Pickle not supported for CommProperties")
@@ -2927,8 +3044,8 @@ cdef class DevComm:
 cdef _get_dev_comm_requirements_dtype_offsets():
     cdef mcclDevCommRequirements_t pod = mcclDevCommRequirements_t()
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'version', 'resource_requirements_list', 'team_requirements_list', 'lsa_multimem', 'barrier_count', 'lsa_barrier_count', 'rail_gin_barrier_count', 'lsa_ll_a2a_block_count', 'lsa_ll_a2a_slot_count', 'gin_force_enable', 'gin_context_count', 'gin_signal_count', 'gin_counter_count', 'gin_connection_type', 'gin_exclusive_contexts', 'gin_queue_depth', 'world_gin_barrier_count'],
-        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.uint8, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.int32, _numpy.int32],
+        'names': ['size_', 'magic', 'version', 'resource_requirements_list', 'team_requirements_list', 'lsa_multimem', 'barrier_count', 'lsa_barrier_count', 'rail_gin_barrier_count', 'lsa_ll_a2a_block_count', 'lsa_ll_a2a_slot_count', 'gin_force_enable', 'gin_context_count', 'gin_signal_count', 'gin_counter_count', 'gin_connection_type', 'gin_exclusive_contexts', 'gin_queue_depth', 'gin_traffic_class', 'world_gin_barrier_count', 'gin_strong_signals_required', 'gin_va_signals_required', 'gin_custom_stride', 'gin_cft_required'],
+        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.uint8, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint8, _numpy.uint8, _numpy.int32, _numpy.uint8],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
@@ -2948,7 +3065,12 @@ cdef _get_dev_comm_requirements_dtype_offsets():
             (<intptr_t>&(pod.ginConnectionType)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.ginExclusiveContexts)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.ginQueueDepth)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginTrafficClass)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.worldGinBarrierCount)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginStrongSignalsRequired)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginVASignalsRequired)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginCustomStride)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.ginCFTRequired)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(mcclDevCommRequirements_t),
     })
@@ -3222,6 +3344,17 @@ cdef class DevCommRequirements:
         self._ptr[0].ginQueueDepth = val
 
     @property
+    def gin_traffic_class(self):
+        """int: """
+        return self._ptr[0].ginTrafficClass
+
+    @gin_traffic_class.setter
+    def gin_traffic_class(self, val):
+        if self._readonly:
+            raise ValueError("This DevCommRequirements instance is read-only")
+        self._ptr[0].ginTrafficClass = val
+
+    @property
     def world_gin_barrier_count(self):
         """int: """
         return self._ptr[0].worldGinBarrierCount
@@ -3231,6 +3364,50 @@ cdef class DevCommRequirements:
         if self._readonly:
             raise ValueError("This DevCommRequirements instance is read-only")
         self._ptr[0].worldGinBarrierCount = val
+
+    @property
+    def gin_strong_signals_required(self):
+        """int: """
+        return self._ptr[0].ginStrongSignalsRequired
+
+    @gin_strong_signals_required.setter
+    def gin_strong_signals_required(self, val):
+        if self._readonly:
+            raise ValueError("This DevCommRequirements instance is read-only")
+        self._ptr[0].ginStrongSignalsRequired = val
+
+    @property
+    def gin_va_signals_required(self):
+        """int: """
+        return self._ptr[0].ginVASignalsRequired
+
+    @gin_va_signals_required.setter
+    def gin_va_signals_required(self, val):
+        if self._readonly:
+            raise ValueError("This DevCommRequirements instance is read-only")
+        self._ptr[0].ginVASignalsRequired = val
+
+    @property
+    def gin_custom_stride(self):
+        """int: """
+        return self._ptr[0].ginCustomStride
+
+    @gin_custom_stride.setter
+    def gin_custom_stride(self, val):
+        if self._readonly:
+            raise ValueError("This DevCommRequirements instance is read-only")
+        self._ptr[0].ginCustomStride = val
+
+    @property
+    def gin_cft_required(self):
+        """int: """
+        return self._ptr[0].ginCFTRequired
+
+    @gin_cft_required.setter
+    def gin_cft_required(self, val):
+        if self._readonly:
+            raise ValueError("This DevCommRequirements instance is read-only")
+        self._ptr[0].ginCFTRequired = val
 
     def __getstate__(self):
         raise pickle.PicklingError("Pickle not supported for DevCommRequirements")
@@ -3293,6 +3470,7 @@ class Result(_IntEnum):
     InvalidUsage = mcclInvalidUsage
     RemoteError = mcclRemoteError
     InProgress = mcclInProgress
+    Timeout = mcclTimeout
     NumResults = mcclNumResults
 
 class CommMemStat(_IntEnum):

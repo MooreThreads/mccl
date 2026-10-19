@@ -11,7 +11,7 @@ $(PLUGIN_SO): mccl-fastsocket/*.cc
 	$(CC) $(INC) -fPIC -shared -o $@ -Wl,-soname,$(PLUGIN_SO) $^
 
 mccl-fastsocket/*.cc:
-	git clone https://github.com/google/mccl-fastsocket.git
+	git clone https://github.com/google/nccl-fastsocket.git mccl-fastsocket
 
 install: $(BUILDDIR)/lib/$(PLUGIN_SO)
 

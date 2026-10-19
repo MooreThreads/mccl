@@ -28,6 +28,22 @@ struct OpSum {
   MCCL_DEVICE_INLINE T operator()(const T& a, const T& b) const { return a + b; }
 };
 
+#if MCCL_CHECK_MUSACC
+// MUSA FP8 scalars expose explicit conversions rather than arithmetic operators.
+template<> struct OpSum<__mt_fp8_e4m3> {
+  using EltType = __mt_fp8_e4m3;
+  MCCL_DEVICE_INLINE EltType operator()(const EltType& a, const EltType& b) const {
+    return EltType(float(a) + float(b));
+  }
+};
+template<> struct OpSum<__mt_fp8_e5m2> {
+  using EltType = __mt_fp8_e5m2;
+  MCCL_DEVICE_INLINE EltType operator()(const EltType& a, const EltType& b) const {
+    return EltType(float(a) + float(b));
+  }
+};
+#endif
+
 template<typename RedOp, typename AccEltType>
 struct AccRedOp { using Type = RedOp; };
 

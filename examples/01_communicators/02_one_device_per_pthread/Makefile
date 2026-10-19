@@ -43,7 +43,7 @@ test: $(TARGET)
 	@echo "Running with default thread count (number of GPUs)"
 	./$(TARGET)
 	@echo ""
-	@if [ "$$(moore threads-smi -L | wc -l)" -ge 2 ]; then \
+	@if [ "$$(mthreads-gmi -L | wc -l)" -ge 2 ]; then \
 		echo "Running with 2 threads"; \
 		NTHREADS=2 ./$(TARGET); \
 	fi

@@ -590,7 +590,7 @@ static mcclResult_t rasCollConnsMerge(struct rasCollective* coll, struct rasMsg*
 static mcclResult_t rasCollCommsInit(struct rasCollRequest** pReq, size_t* pReqLen, char** pData, int* pNData) {
   mcclResult_t ret = mcclSuccess;
   struct rasCollComms* commsData;
-  int nComms = 0, nRanks = 0, nMissingRanks = 0;
+  int nLocalComms = 0, nRanks = 0, nMissingRanks = 0;
   bool skipMissing = false;
   std::lock_guard<std::mutex> lock(mcclCommsMutex);
   struct rasCollComms::comm* comm;
@@ -639,7 +639,7 @@ static mcclResult_t rasCollCommsInit(struct rasCollRequest** pReq, size_t* pReqL
 
         nMissingRanks += mcclComms[commIdx]->nRanks;
       } // if (!skipMissing)
-      nComms++;
+      nLocalComms++;
     } // if encountered a new communicator
     nRanks++;
     if (!skipMissing)
@@ -650,16 +650,16 @@ static mcclResult_t rasCollCommsInit(struct rasCollRequest** pReq, size_t* pReqL
   // pointer manipulations somewhat unwieldy...
   // This is extra complicated because of the "hidden" array of struct rasCollCommsMissingRank following the
   // ranks array for each communicator.
-  *pNData = sizeof(*commsData) + nComms * sizeof(*commsData->comms) + nRanks * sizeof(*commsData->comms[0].ranks) +
+  *pNData = sizeof(*commsData) + nLocalComms * sizeof(*commsData->comms) + nRanks * sizeof(*commsData->comms[0].ranks) +
     nMissingRanks * sizeof(struct rasCollCommsMissingRank);
   MCCLCHECKGOTO(mcclCalloc(pData, *pNData), ret, fail);
   commsData = (struct rasCollComms*)*pData;
-  commsData->nComms = nComms;
+  commsData->nComms = nLocalComms;
 
   // comm points at the space in the accumulated data where the info about the current communicator is to be stored.
   comm = commsData->comms;
   // collCommIdx counts rasCollComms::comm (comm); commIdx indexes mcclComms.
-  for (int collCommIdx = 0, commIdx = 0; collCommIdx < nComms; collCommIdx++) {
+  for (int collCommIdx = 0, commIdx = 0; collCommIdx < nLocalComms; collCommIdx++) {
     struct mcclComm* mcclComm = mcclComms[commIdx];
     if (!__atomic_load_n(&mcclComm->peerInfoValid, __ATOMIC_ACQUIRE))
       continue;

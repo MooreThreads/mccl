@@ -45,6 +45,9 @@ enum mcclCeTransferMode {
 };
 
 MCCL_PARAM(CeUsePullMode, "CE_USE_PULL_MODE", 1);
+// AllGather already has a CE batch-transfer implementation. Keep the newer
+// graph-transfer optimization opt-in until it is safe on all supported DDKs.
+MCCL_PARAM(CeAllGatherGraphEnable, "CE_ALLGATHER_GRAPH_ENABLE", 0);
 
 bool mcclCeUsePullMode() {
   int64_t mode = mcclParamCeUsePullMode();
@@ -71,6 +74,17 @@ bool mcclCeTransferGraphSupported() {
          pfn_muGraphAddMemTransferNode != nullptr &&
          pfn_muGraphExecMemWaitWriteNodeSetParams != nullptr &&
          pfn_muGraphExecMemTransferNodeSetParams != nullptr;
+}
+
+bool mcclCeAllGatherGraphSupported() {
+  return mcclParamCeAllGatherGraphEnable() != 0 && mcclCeTransferGraphSupported();
+}
+
+bool mcclCeAllGatherIsInplace(const void* sendBuff, const void* recvBuff,
+                              size_t chunkBytes, int rank) {
+  if (sendBuff == nullptr || recvBuff == nullptr || rank < 0) return false;
+  return sendBuff == static_cast<const uint8_t*>(recvBuff) +
+                         static_cast<size_t>(rank) * chunkBytes;
 }
 
 static void mcclCeRecordError(mcclResult_t* ret, mcclResult_t next) {
@@ -574,6 +588,8 @@ mcclResult_t mcclCeAllGather(struct mcclComm* comm, struct mcclCeCollArgs* args,
   const size_t chunkBytes = args->nElts * args->eltSize;
   uint8_t* mySendBuff = (uint8_t*)args->sendBuff;
   uint8_t* myRecvBuff = (uint8_t*)args->recvBuff + comm->rank * chunkBytes;
+  const bool inPlace = mcclCeAllGatherIsInplace(args->sendBuff, args->recvBuff,
+                                                chunkBytes, comm->rank);
   bool pullMode = mcclCeUsePullMode();
   void* peerSendBuff;
   void* peerRecvBuff;
@@ -600,8 +616,13 @@ mcclResult_t mcclCeAllGather(struct mcclComm* comm, struct mcclCeCollArgs* args,
   for (int r = 1; r < comm->nRanks; r++) {
     int targetRank = (comm->rank + r) % comm->nRanks;
     if (pullMode) {
-      // Pull the slice that the peer at targetRank stores at our rank index.
-      offset = mySendBuff - (uint8_t*)args->sendWin->userPtr;
+      // Out-of-place send buffers have the same window offset on every rank.
+      // In-place AllGather stores each peer's input in that peer's own rank
+      // slot inside recvBuff, so use targetRank rather than the local rank.
+      offset = inPlace
+          ? (uint8_t*)args->recvBuff - (uint8_t*)args->sendWin->userPtr +
+                (size_t)targetRank * chunkBytes
+          : mySendBuff - (uint8_t*)args->sendWin->userPtr;
       MCCLCHECKGOTO(mcclDevrGetLsaRankPtr(comm, args->sendWin, offset, targetRank, &peerSendBuff), ret, fail);
       batchOpsParams.srcs[batchOpsParams.numOps] = (void*)peerSendBuff;
       batchOpsParams.dsts[batchOpsParams.numOps] = (void*)((uint8_t*)args->recvBuff + targetRank * chunkBytes);
@@ -873,6 +894,22 @@ static inline bool isLargeSizeCollective(struct mcclComm* comm, size_t count,
                                          mcclDataType_t datatype) {
   size_t totalSize = count * mcclTypeSize(datatype) * (size_t)comm->nRanks;
   return totalSize >= (size_t)mcclParamAceLargeSizeThreshold();
+}
+
+static inline bool mcclCeReduceScatterIsInplace(struct mcclComm* comm,
+                                                 struct mcclCeCollArgs* args) {
+  const size_t localOffset = (size_t)comm->rank * args->nElts * args->eltSize;
+  return args->recvBuff == args->sendBuff + localOffset;
+}
+
+static inline bool mcclCeReduceScatterUseZeroInit(struct mcclComm* comm,
+                                                   struct mcclCeCollArgs* args) {
+  // Zero-initializing recvBuff is valid only when it does not alias the local
+  // input slice. In-place ReduceScatter uses that slice as recvBuff, so a
+  // memset would erase this rank's contribution before the graph reads it.
+  return args->op == mcclSum &&
+         isLargeSizeCollective(comm, args->nElts, args->datatype) &&
+         !mcclCeReduceScatterIsInplace(comm, args);
 }
 
 static mcclResult_t getAtomicType(mcclDataType_t datatype, mcclRedOp_t op,
@@ -1226,9 +1263,11 @@ static mcclResult_t mcclCeAllGatherGraphLaunch(struct mcclComm* comm,
                                                struct mcclCeCollArgs* args,
                                                musaStream_t stream) {
   mcclResult_t ret = mcclSuccess;
-  if (!mcclCeTransferGraphSupported()) return mcclInvalidUsage;
+  if (!mcclCeAllGatherGraphSupported()) return mcclInvalidUsage;
 
-  if (args->sendBuff == args->recvBuff) {
+  const size_t chunkBytes = args->nElts * args->eltSize;
+  if (mcclCeAllGatherIsInplace(args->sendBuff, args->recvBuff,
+                               chunkBytes, comm->rank)) {
     if (comm->ceAllgatherInplaceColl.graphExec == nullptr || args->recvWin == nullptr) return mcclInvalidUsage;
     MCCLCHECKGOTO(mcclCeAllGatherInplaceUpdateParams(comm, args), ret, fail);
     MUSACHECKGOTO(musaGraphLaunch(comm->ceAllgatherInplaceColl.graphExec, stream), ret, fail);
@@ -1572,7 +1611,7 @@ mcclResult_t mcclCeReduceScatterUpdateParams(struct mcclComm* comm,
   const size_t local_offset = (size_t)comm->rank * count;
   uint8_t* local_reduce_ptr = args->sendBuff + local_offset * args->eltSize;
   const size_t local_copy_stride = count / (size_t)comm->nRanks;
-  const bool isLarge = isLargeSizeCollective(comm, count, args->datatype);
+  const bool useZeroInit = mcclCeReduceScatterUseZeroInit(comm, args);
 
   MUatomicType atomicType;
   MCCLCHECKGOTO(getAtomicType(args->datatype, args->op, atomicType), ret, fail);
@@ -1584,8 +1623,9 @@ mcclResult_t mcclCeReduceScatterUpdateParams(struct mcclComm* comm,
     MUCHECKGOTO(muGraphExecMemWaitWriteNodeSetParams(ceColl.graphExec, ceColl.nodes[i][1],
                                                      &readyParam, ceColl.ctx), ret, fail);
 
-    // Update Node 2: copy node – disable for large size, update src/dst otherwise
-    if (isLarge && (args->op == mcclSum)) {
+    // Update Node 2: seed recvBuff from the local input unless the independent
+    // receive buffer was zero-initialized for the large Sum optimization.
+    if (useZeroInit) {
       MUCHECKGOTO(muGraphNodeSetEnabled(ceColl.graphExec, ceColl.nodes[i][2], 0), ret, fail);
       MUCHECKGOTO(muGraphNodeSetEnabled(ceColl.graphExec, ceColl.nodes[i][4], 0), ret, fail);
     } else {
@@ -1637,7 +1677,7 @@ mcclResult_t mcclCeReduceScatterUpdateParams(struct mcclComm* comm,
     atomicParam.elementCount = (unsigned int)count;
     atomicParam.operation = atomicType;
 
-    if (i == comm->rank && !isLarge) {
+    if (i == comm->rank && !useZeroInit) {
       MUCHECKGOTO(muGraphNodeSetEnabled(ceColl.graphExec, ceColl.nodes[i][5], 0), ret, fail);
     } else {
       MUCHECKGOTO(muGraphNodeSetEnabled(ceColl.graphExec, ceColl.nodes[i][5], 1), ret, fail);
@@ -1667,7 +1707,7 @@ mcclResult_t mcclCeReduceScatter(struct mcclComm* comm, struct mcclCeCollArgs* a
   }
   if (args->sendWin == nullptr) return mcclInvalidUsage;
 
-  if (isLargeSizeCollective(comm, args->nElts, args->datatype)) {
+  if (mcclCeReduceScatterUseZeroInit(comm, args)) {
     MUSACHECKGOTO(musaMemsetAsync(args->recvBuff, 0, args->nElts * args->eltSize, stream), ret, fail);
   }
   MCCLCHECKGOTO(mcclCeReduceScatterUpdateParams(comm, args), ret, fail);

@@ -1,0 +1,3 @@
+[submodule "tools/mccl-test"]
+	path = tools/mccl-test
+	url = git@sh-code.mthreads.com:sw/mccl-test.git

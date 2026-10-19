@@ -43,7 +43,10 @@ static mcclResult_t selectTransport(struct mcclComm* comm, struct mcclTopoGraph*
       return mcclSuccess;
     }
   }
-  WARN("No transport found for rank %d[%lx] -> rank %d[%lx]", myInfo->rank, myInfo->busId, peerInfo->rank, peerInfo->busId);
+  MCCL_ERROR_EVENT(MCCL_DOMAIN_UNKNOWN,
+                   "transport selection failed local_rank=%d peer_rank=%d local_bus_id=%lx peer_bus_id=%lx channel=%d conn_index=%d direction=%d",
+                   myInfo->rank, peerInfo->rank, myInfo->busId, peerInfo->busId,
+                   channelId, connIndex, type);
   return mcclSystemError;
 }
 
@@ -402,7 +405,11 @@ mcclResult_t mcclTransportCollNetCheck(struct mcclComm* comm, int collNetSetupFa
     }
   }
   if (collNetSetupFail) {
-    if (comm->localRank == 0) WARN("Cannot initialize CollNet, using point-to-point network instead");
+    if (comm->localRank == 0) {
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_COLLNET,
+                       "CollNet setup failed local_rank=%d local_ranks=%d local_failure=%d",
+                       comm->localRank, comm->localRanks, collNetSetupFail);
+    }
     return mcclSystemError;
   }
   return mcclSuccess;

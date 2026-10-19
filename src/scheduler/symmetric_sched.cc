@@ -15,11 +15,57 @@
 
 #include "scheduler.h"
 
-static bool mcclSymmetricTaskSupported(struct mcclTaskColl*) {
-  return false;
+static bool mcclSymmetricTaskSupported(struct mcclComm* comm, struct mcclTaskColl* task) {
+  if (!comm->symmetricSupport || !comm->isAllMusaP2p) return false;
+  if (comm->nNodes != 1) {
+    if (!comm->symkState.ginNativeReady) return false;
+    // Both enqueue paths normalize AllGather to byte count + mcclInt8.
+    return (task->func == mcclFuncAllGather && task->datatype == mcclInt8) ||
+           (task->func == mcclFuncReduceScatter && task->datatype == mcclFloat32 && task->opDev.op == mcclDevSum);
+  }
+  if (task->func == mcclFuncAllGather) return true;
+  return (task->func == mcclFuncAllReduce || task->func == mcclFuncReduceScatter) &&
+         task->opDev.op == mcclDevSum &&
+         (task->datatype == mcclFloat32 || task->datatype == mcclFloat16 || task->datatype == mcclBfloat16);
 }
 
 mcclResult_t mcclMakeSymmetricTaskList(struct mcclComm* comm, struct mcclTaskColl* task, struct mcclIntruQueue<struct mcclTaskColl, &mcclTaskColl::next>* symTaskQueue, struct mcclTaskColl** remainTasksHead) {
+  // Symmetric LD/ST is opt-in. Ordinary algorithm/protocol overrides take precedence.
+  const char* symKernel = mcclGetEnv("MCCL_SYM_KERNEL");
+  const char* required = mcclGetEnv("MCCL_SYM_KERNEL_REQUIRED");
+  const bool requireSymmetric = required != nullptr && strcmp(required, "1") == 0;
+  if (!comm->symmetricSupport && !requireSymmetric) {
+    *remainTasksHead = task;
+    return mcclSuccess;
+  }
+  if (symKernel == nullptr || symKernel[0] == '\0' ||
+      mcclGetEnv("MCCL_ALGO") != nullptr || mcclGetEnv("MCCL_PROTO") != nullptr) {
+    if (requireSymmetric && task != nullptr) {
+      WARN("MCCL_SYM_KERNEL_REQUIRED=1 requires MCCL_SYM_KERNEL and no MCCL_ALGO/MCCL_PROTO override; ordinary fallback refused");
+      return mcclInvalidUsage;
+    }
+    *remainTasksHead = task;
+    return mcclSuccess;
+  }
+
+  // Validate the entire group before changing its lists/counts. A later invalid
+  // task must not lose an earlier eligible task on this failure path.
+  if (requireSymmetric) {
+    for (struct mcclTaskColl* check = task; check != nullptr; check = check->next) {
+      MCCLCHECK(mcclDevrFindWindow(comm, check->sendbuff, &check->sendWin));
+      MCCLCHECK(mcclDevrFindWindow(comm, check->recvbuff, &check->recvWin));
+      const bool windows = check->sendWin && check->recvWin &&
+          (check->sendWin->winFlags & check->recvWin->winFlags & MCCL_WIN_COLL_SYMMETRIC);
+      const bool supported = mcclSymmetricTaskSupported(comm, check);
+      const bool available = mcclSymkAvailable(comm, check->func, check->opDev.op, check->datatype, check->count);
+      if (!supported || !windows || !available) {
+        WARN("Required symmetric kernel %s unsupported for %s: nodes=%d support=%d windows=%d kernelAvailable=%d; ordinary fallback refused",
+             symKernel, mcclFuncToString(check->func), comm->nNodes, supported, windows, available);
+        return mcclInvalidUsage;
+      }
+    }
+  }
+
   mcclResult_t ret = mcclSuccess;
   int fnOpTySymCount = 0;
   struct mcclTaskColl* tasksSymByFnOpTy[mcclNumFuncs * mcclNumDevRedOps * mcclNumTypes];
@@ -37,7 +83,7 @@ mcclResult_t mcclMakeSymmetricTaskList(struct mcclComm* comm, struct mcclTaskCol
     MCCLCHECK(mcclDevrFindWindow(comm, task->recvbuff, &task->recvWin));
     bool symAvailable = mcclSymkAvailable(comm, task->func, task->opDev.op, task->datatype, task->count);
 
-    if (mcclSymmetricTaskSupported(task) && task->sendWin && task->recvWin && (task->sendWin->winFlags & task->recvWin->winFlags & MCCL_WIN_COLL_SYMMETRIC) && symAvailable) {
+    if (mcclSymmetricTaskSupported(comm, task) && task->sendWin && task->recvWin && (task->sendWin->winFlags & task->recvWin->winFlags & MCCL_WIN_COLL_SYMMETRIC) && symAvailable) {
       if (tasksSymByFnOpTy[index] == nullptr) fnOpTySymIndices[fnOpTySymCount++] = index;
       task->next = tasksSymByFnOpTy[index];
       tasksSymByFnOpTy[index] = task;
@@ -231,13 +277,17 @@ mcclResult_t mcclSymmetricTaskScheduler(struct mcclComm* comm, struct mcclIntruQ
 
   memcpy(&argsBuf->kcomm, &comm->symkState.kcomm, sizeof(comm->symkState.kcomm));
   plan->workBytes = totalCount * mcclTypeSize(headTask->datatype);
-  plan->channelMask = uint64_t(-1) >> (64 - curChannel);
+  // curChannel indexes the first empty channel; avoid shifting by 64 for an empty plan.
+  plan->channelMask = curChannel == 0 ? 0 : (uint64_t(-1) >> (64 - curChannel));
   plan->kernelSymArgs = (void*)argsBuf;
   plan->workStorageType = mcclDevWorkStorageTypeArgs;
 
   if (comm->rank == 0) {
     INFO(MCCL_TUNING, "%s [Symmetric]: %ld Bytes -> Kernel %s nchannels %d nthreads %d nWorks %d", funcName,
          logCount * mcclTypeSize(headTask->datatype), kernelName, curChannel, plan->threadPerBlock, workCount);
+    if (comm->nNodes > 1)
+      INFO(MCCL_TUNING, "Host GIN dispatch: implementation=MUSA-P2P-LSA nodes=%d ranks=%d datatype=%d kernel=%s",
+           comm->nNodes, comm->nRanks, int(headTask->datatype), kernelName);
   }
 
 exit:

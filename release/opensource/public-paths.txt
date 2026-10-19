@@ -1,0 +1,25 @@
+# Paths included in the public MCCL tree.
+# Each entry is checked out from the source ref by sync-public-tree.sh.
+# Internal-only paths are removed afterwards by exclude-paths.txt.
+.gitignore
+.gitmodules
+CMakeLists.txt
+CONTRIBUTING.md
+LICENSE.txt
+Makefile
+README.md
+ThirdPartyNotices.txt
+bindings
+cmake
+contrib
+examples
+ext-net
+ext-profiler
+ext-tuner
+install.sh
+makefiles
+pkg
+setup.sh
+src
+tools
+version-query

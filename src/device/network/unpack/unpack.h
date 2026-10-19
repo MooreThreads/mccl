@@ -24,17 +24,7 @@
 // #define ALIGNED_LOAD
 
 inline __device__ void load64gpu(const uint64_t* ptr, uint64_t &v) {
-  uint64_t ans;
-  #if __MUSA_ARCH__ >= 410
-      /*asm volatile("ld.relaxed.gpu.u64 {%0}, [%1];"
-      : "=l"(v) : "l"(ptr) : "memory");*/
-      v = volatile_load(ptr);
-  #else
-      /*asm volatile("ld.volatile.global.u64 {%0}, [%1];"
-      : "=l"(v) : "l"(ptr) : "memory");*/
-      ans = volatile_load(const_cast<uint64_t*>(ptr));
-      v = ans;
-  #endif
+  v = volatile_load(const_cast<uint64_t*>(ptr));
 }
 
 #define PAGE_META_SIZE 16

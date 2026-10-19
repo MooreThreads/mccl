@@ -136,6 +136,15 @@ struct mcclSharedResources {
   int tpNChannels;
   int tpP2pNChannels;
   int tpP2pChunkSize;
+  bool tpP2pChunkSizeExplicit;
+  // Physical SIMPLE storage/stride must be inherited by resource-sharing comms.
+  int tpSimpleBuffSize;
+  bool tpAutoTuning;
+  // Dense-AllToAll FIFO geometry belongs to the shared P2P connectors. A
+  // split comm may create those connectors first, so it must inherit the
+  // owner's geometry instead of falling back to the generic SIMPLE FIFO.
+  int tpP2pAlltoallBufferSize;
+  int tpP2pAlltoallChunkSize;
   uint64_t magic;
 
   // top parent rank to localRank translation table
@@ -206,6 +215,9 @@ struct mcclTaskColl {
   mcclRedOp_t opHost;
   struct mcclDevRedOpFull opDev;
   int chunkSteps, sliceSteps;
+  mcclCollConfig_t collConfig; // resolved values, no caller-owned string/list
+  uint64_t algMask;
+  bool aggIsolate;
   // Computed later:
   size_t trafficBytes;
   int32_t nMaxChannels:8;
@@ -253,6 +265,9 @@ struct mcclTaskP2p {
   mcclDataType_t datatype;
   int root;
   size_t bytes;
+  size_t tuningBytes; // original per-peer payload before Scatter segmentation
+  musaEvent_t launchCompletionEvent;
+  uint64_t profilerTag;
 
   // Profiler plugin
   int eActivationMask;
@@ -311,6 +326,8 @@ struct mcclKernelPlan {
   uint64_t channelMask; // bitset of which channels are present
   bool hasProxyOps; // does any channel have a non-empty proxyOpQueue
   int threadPerBlock;
+  int cgaClusterSize;
+  musaEvent_t launchCompletionEvent;
 
   int collOpCount; // Number of collectives in this plan.
   int nWorkBatches; // Number of work batches.
@@ -419,6 +436,8 @@ struct mcclKernelPlanner {
   struct Peer* peers/*[nRanks]*/;
   int nTasksColl, nTasksP2p, nTasksRma;
   int nTasksP2pSend, nTasksP2pRecv;
+  musaEvent_t userLaunchEvent;
+  musaEvent_t lastKernelLaunchEvent;
   bool persistent;
   int funcId;
   // The list of user streams aggregated over all tasks present.
@@ -470,7 +489,7 @@ struct mcclKernelPlanner {
   struct mcclKernelPlan* unlaunchedPlansHead;
 };
 
-#define MCCL_MAGIC 0x0280028002800280 // Nickel atomic number is 28.
+#define MCCL_MAGIC 0x0280028002800280 // Miko; 0x28 retained as the historical magic value.
 
 typedef enum mcclGroupTaskType {
   mcclGroupTaskTypeCollective = 0,
@@ -564,13 +583,15 @@ struct mcclComm {
 
   // Channels for collectives
   int nChannels; // connection nChannels
-  int collChannels; // enqueue nChannels
+  int collChannels; // original topology/user channel budget before automatic growth
+  int autoCollChannelTarget; // MP-bounded native-collective target; 0 disables
   int mtlsChannels; // enqueue nChannels
   // all mtls heads stored to check if we can splitShare
   int mtlsHeads[MAXCHANNELS];
   // Channels (per peer) for p2p
   int p2pnChannels;
   int p2pnChannelsPerPeer;
+  int p2pMaxPeers;
   int p2pSchedGroupSize;
 
   // Should this comm allocate LL buffers for network P2P connections?
@@ -579,6 +600,13 @@ struct mcclComm {
   // Buffer sizes
   int buffSizes[MCCL_NUM_PROTOCOLS];
   int p2pChunkSize;
+  bool p2pChunkSizeExplicit;
+  bool autoTuning; // enable existing per-op work-granularity heuristics
+  bool autoTuningP2p; // enable the same heuristics for P2P work selection
+  // Dense-AllToAll-only chunk/FIFO sizing. Kept separate from p2pChunkSize so
+  // an explicit MCCL_BUFFSIZE does not disable the larger AllToAll pipeline.
+  int p2pAlltoallBufferSize;
+  int p2pAlltoallChunkSize;
   int mtlsChunkSize;
 
   // Tuner values

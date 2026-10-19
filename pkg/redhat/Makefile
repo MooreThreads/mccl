@@ -13,6 +13,7 @@
 include ../../makefiles/common.mk
 include ../../makefiles/version.mk
 BUILDDIR ?= $(abspath ../../build)
+TXZDIR := $(BUILDDIR)/pkg/txz
 RPMPREPDIR := $(BUILDDIR)/redhat
 PKGDIR  := $(BUILDDIR)/pkg/rpm/
 
@@ -38,7 +39,7 @@ build : prep
 	$(MAKE) -C ../txz build BUILDDIR=$(BUILDDIR)
 	@printf "Building Redhat package\n"
 	mkdir -p $(PKGDIR)
-	rpmbuild --define "_sourcedir $(BUILDDIR)/pkg/txz" \
+	rpmbuild --define "_sourcedir $(TXZDIR)" \
                  --define "_rpmdir $(PKGDIR)" \
                  --define "_builddir $(PKGDIR)/build/" \
                  --define "_buildrootdir $(PKGDIR)/buildroot/" \

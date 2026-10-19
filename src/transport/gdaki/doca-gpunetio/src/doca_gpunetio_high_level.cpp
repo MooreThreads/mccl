@@ -122,7 +122,7 @@ static doca_error_t create_gpu_umem(struct doca_gpu *gpu_dev, struct ibv_pd *ibp
         status = doca_gpu_dmabuf_fd(gpu_dev, umem_ptr, umem_sz, &dmabuf_fd);
         if (status != DOCA_SUCCESS) {
             DOCA_LOG(LOG_WARNING,
-                     "GPU doesn't support dmabuf, fallback to legacy moore threads-peermem mode");
+                     "GPU doesn't support dmabuf, fallback to legacy mt_peermem mode");
             dmabuf_fd = DOCA_VERBS_DMABUF_INVALID_FD;
         }
 
@@ -131,12 +131,12 @@ static doca_error_t create_gpu_umem(struct doca_gpu *gpu_dev, struct ibv_pd *ibp
         if (status != DOCA_SUCCESS) {
             if (dmabuf_fd > 0) {
                 DOCA_LOG(LOG_WARNING,
-                         "Failed to create gpu umem with dmabuf. Fallback to legacy moore threads-peermem "
+                         "Failed to create gpu umem with dmabuf. Fallback to legacy mt_peermem "
                          "mode");
                 status = doca_verbs_umem_create(ibctx, umem_ptr, umem_sz, IBV_ACCESS_LOCAL_WRITE,
                                                 DOCA_VERBS_DMABUF_INVALID_FD, 0, umem);
                 if (status != DOCA_SUCCESS) {
-                    DOCA_LOG(LOG_ERR, "Failed to create gpu umem with moore threads-peermem mode");
+                    DOCA_LOG(LOG_ERR, "Failed to create gpu umem with mt_peermem mode");
                     goto destroy_resources;
                 }
             } else {
@@ -161,7 +161,7 @@ static doca_error_t create_gpu_umem(struct doca_gpu *gpu_dev, struct ibv_pd *ibp
         status = doca_verbs_umem_create(ibctx, umem_ptr, umem_sz, IBV_ACCESS_LOCAL_WRITE,
                                         DOCA_VERBS_DMABUF_INVALID_FD, 0, umem);
         if (status != DOCA_SUCCESS) {
-            DOCA_LOG(LOG_ERR, "Failed to create gpu umem with moore threads-peermem mode");
+            DOCA_LOG(LOG_ERR, "Failed to create gpu umem with mt_peermem mode");
             goto destroy_resources;
         }
     }

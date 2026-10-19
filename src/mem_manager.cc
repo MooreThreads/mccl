@@ -55,7 +55,9 @@ class PthreadMutexGuard {
       : mutex_(mutex), locked_(false), status_(mcclSuccess) {
     int ret = pthread_mutex_lock(mutex_);
     if (ret != 0) {
-      WARN("Call to pthread_mutex_lock failed: %s", strerror(ret));
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_THREAD,
+                       "pthread_mutex_lock failed mutex=%p ret=%d(%s)",
+                       mutex_, ret, strerror(ret));
       status_ = mcclSystemError;
       return;
     }
@@ -324,7 +326,9 @@ mcclResult_t mcclMemManagerInit(struct mcclComm* comm) {
   MCCLCHECK(mcclCalloc(&mgr, 1));
   int pthreadRet = pthread_mutex_init(&mgr->lock, nullptr);
   if (pthreadRet != 0) {
-    WARN("Call to pthread_mutex_init failed: %s", strerror(pthreadRet));
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_THREAD,
+                     "pthread_mutex_init failed mutex=%p rank=%d device=%d ret=%d(%s)",
+                     &mgr->lock, comm->rank, comm->musaDev, pthreadRet, strerror(pthreadRet));
     free(mgr);
     return mcclSystemError;
   }

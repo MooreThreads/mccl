@@ -446,7 +446,9 @@ static mcclResult_t asyncJobLaunch(struct mcclIntruQueue<struct mcclAsyncJob, &m
         } else if (state == mcclGroupJobDone) {
           int err;
           if ((err = pthread_join(job->thread, nullptr)) != 0) {
-            WARN("Error waiting for pthread_join: %s", strerror(err));
+            MCCL_ERROR_EVENT(MCCL_DOMAIN_THREAD,
+                             "pthread join failed rc=%d error=%s job=%p job_result=%d",
+                             err, strerror(err), job, job->result);
             ret = mcclSystemError;
           }
           job->state = mcclGroupJobJoined;

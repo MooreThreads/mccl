@@ -10,6 +10,9 @@ BUILDDIR ?= $(abspath ../../../build)
 LIBDIR := $(BUILDDIR)/lib
 INCDIR := $(BUILDDIR)/include
 DST_DIR := $(BUILDDIR)/test/mccl_ep
+MCCL_ROOT ?= $(BUILDDIR)
+MCCL_INC ?= $(MCCL_ROOT)/include
+MCCL_LIBDIR ?= $(MCCL_ROOT)/lib
 
 MPI_CFLAGS ?= -DMPI_SUPPORT $(shell mpicxx --showme:compile 2>/dev/null)
 MPI_LDFLAGS ?= $(shell mpicxx --showme:link 2>/dev/null || echo -lmpi)
@@ -25,8 +28,8 @@ TEST_SRCS := \
 TEST_BINS := $(TEST_SRCS:%.cu=$(DST_DIR)/%)
 
 TEST_MTMUFLAGS := -x musa -mtgpu $(MCC_GENCODE) \
-	-I. -I.. -I../include -I$(INCDIR) $(MPI_CFLAGS) -fPIC $(CXXSTD)
-TEST_LDFLAGS := -L$(LIBDIR) -L$(MUSA_LIB) -lmccl_ep -lmccl \
+	-I$(MCCL_INC) -I. -I.. -I../include -I$(INCDIR) $(MPI_CFLAGS) -fPIC $(CXXSTD)
+TEST_LDFLAGS := -L$(LIBDIR) -L$(MCCL_LIBDIR) -L$(MUSA_LIB) -lmccl_ep -lmccl \
 	$(MPI_LDFLAGS) -lpthread -lrt -ldl -lmusart -lmusa
 
 .PHONY: all clean

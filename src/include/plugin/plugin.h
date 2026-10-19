@@ -20,12 +20,14 @@ enum mcclPluginType {
   mcclPluginTypeTuner,
   mcclPluginTypeProfiler,
   mcclPluginTypeEnv,
+  mcclPluginTypeRma,
 };
 
 void* mcclOpenNetPluginLib(const char* name);
 void* mcclOpenTunerPluginLib(const char* name);
 void* mcclOpenProfilerPluginLib(const char* name);
 void* mcclOpenEnvPluginLib(const char* name);
+void* mcclOpenRmaPluginLib(const char* name);
 void* mcclGetNetPluginLib(enum mcclPluginType type);
 mcclResult_t mcclClosePluginLib(void* handle, enum mcclPluginType type);
 

@@ -11,16 +11,84 @@
  *************************************************************************/
 
 #include <assert.h>
+#include <mutex>
+#include <strings.h>
 #include <unistd.h>
 #include "mccl.h"
 #include "comm.h"
 #include "gin/gin_host.h"
 #include "alloc.h"
 #include "checks.h"
+#include "param.h"
 #include "gdrwrap.h"
 #include "musawrap.h"
 #include "plugin/mccl_net.h"
+#include "plugin/mccl_rma.h"
+#include "rma/rma_properties.h"
 #include "mccl_device/gin/proxy/gin_proxy_device_host_common.h"
+
+// GIN Proxy is an adapter over the process-selected RMA provider. The table is
+// published once because communicator initialization may run concurrently.
+// GIN and Direct RMA still own distinct provider contexts.
+static std::once_flag rmaBackendOnce;
+static mcclRma_t *rmaBackend;
+extern int64_t mcclParamGinType();
+
+mcclGin_t mcclGinProxy = {
+  NULL, NULL, NULL, NULL, NULL, NULL,
+  NULL, // createContext: use mcclGinProxyCreateRmaContext
+  NULL, NULL, NULL, NULL,
+  NULL, NULL,
+  NULL, NULL, NULL,
+  NULL, // progress: use mcclGinProxyProgressRma
+  NULL, // queryLastError: use mcclGinProxyQueryLastErrorRma
+  NULL,
+  NULL, NULL
+};
+
+static mcclResult_t mcclGinProxyGetProperties(
+    int dev, mcclNetProperties_t* props) {
+  if (rmaBackend == nullptr || rmaBackend->getProperties == nullptr)
+    return mcclInvalidUsage;
+  mcclNetProperties_v12_t rmaProps = {};
+  MCCLCHECK(rmaBackend->getProperties(dev, &rmaProps));
+  return mcclNetCopyProperties(rmaProps, props);
+}
+
+mcclResult_t mcclGinProxyInit(struct mcclComm *comm) {
+  if (comm == nullptr || comm->rmaState.rmaBackend == nullptr) {
+    WARN("GIN Proxy: RMA backend not found");
+    return mcclInvalidArgument;
+  }
+  mcclRma_t *selected = comm->rmaState.rmaBackend;
+  std::call_once(rmaBackendOnce, [selected]() {
+    rmaBackend = selected;
+    mcclGinProxy.name = selected->name;
+    mcclGinProxy.init = selected->init;
+    mcclGinProxy.devices = selected->devices;
+    mcclGinProxy.getProperties = mcclGinProxyGetProperties;
+    mcclGinProxy.listen = selected->listen;
+    mcclGinProxy.connect = selected->connect;
+    mcclGinProxy.closeColl = selected->closeColl;
+    mcclGinProxy.closeListen = selected->closeListen;
+    mcclGinProxy.finalize = selected->finalize;
+  });
+  if (rmaBackend != selected) {
+    WARN("GIN Proxy: RMA backend changed from %s to %s",
+         rmaBackend ? rmaBackend->name : "none", selected->name);
+    return mcclInvalidUsage;
+  }
+
+  // Preserve GDAKI. Proxy selection is finalized here, after the independent
+  // RMA plugin has been acquired; the NET plugin no longer exposes a second IB
+  // implementation solely to bootstrap GIN Proxy.
+  struct mcclGinState *ginState = &comm->sharedRes->ginState;
+  if (ginState->ginType == MCCL_NET_DEVICE_GIN_GDAKI ||
+      mcclParamGinType() == MCCL_NET_DEVICE_GIN_GDAKI) return mcclSuccess;
+  ginState->ginType = MCCL_NET_DEVICE_GIN_PROXY;
+  ginState->mcclGin = &mcclGinProxy;
+  return mcclSuccess;
+}
 
 MCCL_PARAM(GinProxyQueueSize, "GIN_PROXY_QUEUE_SIZE", -1);
 extern int64_t mcclParamIbDataDirect();
@@ -35,7 +103,9 @@ struct ginProxyGfdState {
 
 // a member might be on the GPU, if it has a *GdrHandle counterpart
 struct ginProxyHostGpuCtx {
+  int contextId;
   size_t queueSize;
+  uint8_t flushesAllPutsOnAnySignal;
 
   // size = nRanks * queueSize
   mcclGinProxyGfd_t *queues;
@@ -56,11 +126,36 @@ struct ginProxyHostGpuCtx {
   void *inlinesGinHandle;
 };
 
+struct ginProxyCtx;
+
+struct ginProxyBackendOps {
+  mcclResult_t (*test)(struct ginProxyCtx *ctx, void *request, int *done);
+  mcclResult_t (*put)(struct ginProxyCtx *ctx, int contextId,
+                      uint64_t srcOff, void *srcMhandle,
+                      size_t size, uint64_t dstOff, void *dstMhandle,
+                      uint32_t rank, void **request);
+  mcclResult_t (*putSignal)(struct ginProxyCtx *ctx, int contextId, uint64_t srcOff,
+                            void *srcMhandle, size_t size, uint64_t dstOff,
+                            void *dstMhandle, uint32_t rank, uint64_t signalOff,
+                            void *signalMhandle, uint64_t signalValue,
+                            uint32_t signalOp, bool isStrongSignal,
+                            void **request);
+  mcclResult_t (*get)(struct ginProxyCtx *ctx, int contextId,
+                      uint64_t srcOff, void *srcMhandle,
+                      size_t size, uint64_t dstOff, void *dstMhandle,
+                      uint32_t rank, void **request);
+  mcclResult_t (*progress)(struct ginProxyCtx *ctx);
+};
+
 struct ginProxyCtx {
   struct mcclComm *comm;
   void *collComm;
+  mcclRma_t *rmaBackend;
+  const struct ginProxyBackendOps *backendOps;
+  void *rmaCtx;
   mcclNetDeviceHandle_v11_t *devHandle;
-  mcclNetProperties_t props;
+  uint32_t *pisDev;
+  mcclNetProperties_v12_t props;
 
   // GPU queues, if GDR on the GPU, else on the CPU
   // Queue size, must be a power of 2
@@ -73,6 +168,7 @@ struct ginProxyCtx {
   void *signalsMhandle;
   void *signalsGinHandle;
   uint64_t *signalsDev;
+  int nContexts;
   int nSignals;
   int nCounters;
   int hasError;
@@ -124,13 +220,59 @@ static mcclResult_t getDmaBufFd(void *addr, size_t length, int *fd,
   MUresult status = pfn_muMemGetHandleForAddressRange((void *)fd, (MUdeviceptr)addr, alignedSize,
                                                       MU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
   if (status == MUSA_SUCCESS) return mcclSuccess;
+  INFO(MCCL_ALLOC,
+       "getDmaBufFd: export rejected by MUSA addr=%p size=%zu alignedSize=%zu status=%d "
+       "(pageAlignedAddr=%d)", addr, length, alignedSize, (int)status,
+       ((uintptr_t)addr % hostPageSize) == 0);
+  return mcclInvalidUsage;
 #endif
 
   return mcclInvalidUsage;
 }
 
-static mcclResult_t proxyGinPollCompletions(mcclGin_t *ginComm, void *collComm,
-                                            struct ginProxyCtx *ctx,
+static mcclResult_t proxyRmaTest(struct ginProxyCtx *ctx, void *request, int *done) {
+  return ctx->rmaBackend->test(ctx->collComm, request, done);
+}
+
+static mcclResult_t proxyRmaPut(struct ginProxyCtx *ctx, int contextId,
+                                uint64_t srcOff, void *srcMhandle,
+                                size_t size, uint64_t dstOff, void *dstMhandle,
+                                uint32_t rank, void **request) {
+  return ctx->rmaBackend->iput(ctx->rmaCtx, contextId, srcOff, srcMhandle, size, dstOff,
+                              dstMhandle, rank, mcclRmaOptFlagsDefault, request);
+}
+
+static mcclResult_t proxyRmaPutSignal(struct ginProxyCtx *ctx, int contextId, uint64_t srcOff,
+                                      void *srcMhandle, size_t size, uint64_t dstOff,
+                                      void *dstMhandle, uint32_t rank, uint64_t signalOff,
+                                      void *signalMhandle, uint64_t signalValue,
+                                      uint32_t signalOp, bool isStrongSignal,
+                                      void **request) {
+  return ctx->rmaBackend->iputSignal(ctx->rmaCtx, contextId, srcOff, srcMhandle, size, dstOff,
+                                    dstMhandle, rank, signalOff, signalMhandle,
+                                    signalValue, signalOp, isStrongSignal,
+                                    mcclRmaOptFlagsDefault, request);
+}
+
+static mcclResult_t proxyRmaGet(struct ginProxyCtx *ctx, int contextId,
+                                uint64_t srcOff, void *srcMhandle,
+                                size_t size, uint64_t dstOff, void *dstMhandle,
+                                uint32_t rank, void **request) {
+  if (ctx->rmaBackend->iget == nullptr) return mcclInvalidUsage;
+  return ctx->rmaBackend->iget(ctx->rmaCtx, contextId, srcOff, srcMhandle, size, dstOff,
+                              dstMhandle, rank, mcclRmaOptFlagsDefault, request);
+}
+
+static mcclResult_t proxyRmaProgress(struct ginProxyCtx *ctx) {
+  return ctx->rmaBackend->rmaProgress == nullptr ? mcclSuccess :
+    ctx->rmaBackend->rmaProgress(ctx->rmaCtx);
+}
+
+static const struct ginProxyBackendOps rmaBackendOps = {
+  proxyRmaTest, proxyRmaPut, proxyRmaPutSignal, proxyRmaGet, proxyRmaProgress
+};
+
+static mcclResult_t proxyGinPollCompletions(struct ginProxyCtx *ctx,
                                             struct ginProxyHostGpuCtx *hostGpuCtx) {
   for (int targetRank = 0; targetRank < ctx->comm->nRanks; targetRank++) {
     // loop on all seen but unconsumed GFDs
@@ -140,16 +282,18 @@ static mcclResult_t proxyGinPollCompletions(mcclGin_t *ginComm, void *collComm,
         &hostGpuCtx->states[targetRank * hostGpuCtx->queueSize + idx];
       // no need to poll if already done
       if (!state->done) {
-        ginComm->test(collComm, state->request, &state->done);
+        MCCLCHECK(ctx->backendOps->test(ctx, state->request, &state->done));
         if (state->done) {
           TRACE(MCCL_NET, "GFD completed - stateIdx: %lu, request: %p", state - hostGpuCtx->states,
                 state->request);
           // update the counter specified in the GFD
           if (state->op & mcclGinProxyOpWithCounter) {
-            __atomic_store_n(&ctx->counters[state->counterId], ctx->counters[state->counterId] + 1,
+            const int counterIndex =
+                hostGpuCtx->contextId * ctx->nCounters + state->counterId;
+            __atomic_store_n(&ctx->counters[counterIndex], ctx->counters[counterIndex] + 1,
                              __ATOMIC_RELAXED);
             TRACE(MCCL_NET, "Updated counter %d to %ld", state->counterId,
-                  ctx->counters[state->counterId]);
+                  ctx->counters[counterIndex]);
           }
         }
       }
@@ -172,7 +316,7 @@ static int proxyGinPollGfd(struct ginProxyCtx *ctx, ginProxyHostGpuCtx *hostGpuC
   mcclGinProxyGfd_t *q = hostGpuCtx->queues + targetRank * hostGpuCtx->queueSize;
   uint32_t idx = hostGpuCtx->sis[targetRank] & (hostGpuCtx->queueSize - 1);
   mcclGinProxyQword_t qword;
-  __atomic_load(&q[idx].qword[mcclGinProxyGfdHeader].raw, &qword.raw, __ATOMIC_RELAXED);
+  __atomic_load(&q[idx].qword[mcclGinProxyGfdHeader].raw, &qword.raw, __ATOMIC_ACQUIRE);
   if (qword.flag.v == 0) {
     return 0;
   }
@@ -196,7 +340,7 @@ static int proxyGinPollGfd(struct ginProxyCtx *ctx, ginProxyHostGpuCtx *hostGpuC
   // set the counter_id into the state
   uint32_t stateIdx = targetRank * hostGpuCtx->queueSize + idx;
   *state = &hostGpuCtx->states[stateIdx];
-  (*state)->op = (mcclGinProxyOp_t)(gfd->qword[mcclGinProxyGfdHeader].header.op);
+  (*state)->op = (mcclGinProxyOp_t)(gfd->qword[mcclGinProxyGfdHeaderExt].headerExt.op);
   (*state)->counterId = gfd->qword[mcclGinProxyGfdCompletion].completion.counterId;
   (*state)->done = 0;
   (*state)->request = NULL;
@@ -204,7 +348,7 @@ static int proxyGinPollGfd(struct ginProxyCtx *ctx, ginProxyHostGpuCtx *hostGpuC
   TRACE(MCCL_NET,
         "GFD to target PE %d raw idx: %u, idx: %u - op: %#lx, size: %lu, srcOff: %lu, dstOff: %lu, "
         "srcHandle: %lu, dstHandle: %lu, counterId: %u, signalId: %u, stateIdx: %u",
-        targetRank, hostGpuCtx->sis[targetRank], idx, gfd->qword[mcclGinProxyGfdHeader].header.op,
+        targetRank, hostGpuCtx->sis[targetRank], idx, gfd->qword[mcclGinProxyGfdHeaderExt].headerExt.op,
         gfd->qword[mcclGinProxyGfdHeader].header.size,
         gfd->qword[mcclGinProxyGfdSrcOff].srcOff.srcOff,
         gfd->qword[mcclGinProxyGfdDstOff].dstOff.dstOff,
@@ -218,9 +362,20 @@ static int proxyGinPollGfd(struct ginProxyCtx *ctx, ginProxyHostGpuCtx *hostGpuC
   return 1;
 }
 
+static inline uint64_t extractGfdSignalVal(mcclGinProxyGfd_t *gfd) {
+  uint64_t signalVal = gfd->qword[mcclGinProxyGfdCompletion].completion.signalValLow;
+  signalVal |= (uint64_t)gfd->qword[mcclGinProxyGfdSignalVal].signalVal.signalValLow2 << 16;
+  signalVal |= (uint64_t)gfd->qword[mcclGinProxyGfdSignalVal].signalVal.signalValHigh << 32;
+  return signalVal;
+}
+
+static inline bool extractGfdRequestedStrong(mcclGinProxyGfd_t *gfd) {
+  return (gfd->qword[mcclGinProxyGfdHeaderExt].headerExt.op &
+          mcclGinProxyOpWeakSignal) == 0;
+}
+
 static int mapGfdOpToCollNetOp(mcclGinProxyGfd_t *gfd) {
-  switch (gfd->qword[mcclGinProxyGfdHeader].header.op &
-          (mcclGinProxyOpComplMask & ~mcclGinProxyOpWithCounter)) {
+  switch (gfd->qword[mcclGinProxyGfdHeaderExt].headerExt.op & mcclGinProxyOpSignalMask) {
     case mcclGinProxyOpWithSignalInc:
       return MCCL_NET_SIGNAL_OP_INC;
     case mcclGinProxyOpWithSignalAdd:
@@ -230,17 +385,34 @@ static int mapGfdOpToCollNetOp(mcclGinProxyGfd_t *gfd) {
   }
 }
 
-static mcclResult_t proxyGinProcessGfd(mcclGin_t *ginComm, void *collComm, struct ginProxyCtx *ctx,
+static mcclResult_t proxyGinProcessGfd(struct ginProxyCtx *ctx,
                                        struct ginProxyHostGpuCtx *hostGpuCtx, int targetRank,
                                        mcclGinProxyGfd_t *gfd, struct ginProxyGfdState *state) {
   int signalOp;
   uint64_t signalVal;
 
+  // A VA signal is a signal-only GFD: it carries the signal window handle and
+  // GIN-relative offset instead of a put, so it is dispatched before the
+  // put/get switch and never reads the source fields.
+  if (gfd->qword[mcclGinProxyGfdHeaderExt].headerExt.op & mcclGinProxyOpVASignal) {
+    uint64_t vaSignalOff = gfd->qword[mcclGinProxyGfdVASignalOff].vaSignalOff.vaSignalOff;
+    void *vaSignalHandle =
+      (void *)(uint64_t)gfd->qword[mcclGinProxyGfdVASignalHandle].vaSignalHandle.vaSignalHandle;
+    signalVal = extractGfdSignalVal(gfd);
+    signalOp = mapGfdOpToCollNetOp(gfd);
+    MCCLCHECK(ctx->backendOps->putSignal(ctx, hostGpuCtx->contextId,
+                                         0, nullptr, 0, 0, nullptr, targetRank,
+                                         vaSignalOff, vaSignalHandle, signalVal, signalOp,
+                                         extractGfdRequestedStrong(gfd),
+                                         &state->request));
+    return mcclSuccess;
+  }
+
   uint64_t size = gfd->qword[mcclGinProxyGfdHeader].header.size;
   uint64_t srcOff;
   void *srcHandle;
-  if (gfd->qword[mcclGinProxyGfdHeader].header.op & mcclGinProxyOpWithInline) {
-    uint64_t *inlineVal = &hostGpuCtx->inlines[gfd - hostGpuCtx->queues];
+  if (gfd->qword[mcclGinProxyGfdHeaderExt].headerExt.op & mcclGinProxyOpWithInline) {
+    uint64_t *inlineVal = &hostGpuCtx->inlines[state - hostGpuCtx->states];
     srcOff = (uint64_t)&inlineVal[0] - (uint64_t)hostGpuCtx->inlines;
     // reconstruct the inline value from the two qwords
     *inlineVal = gfd->qword[mcclGinProxyGfdInlineLow].inlineLow.inlineValLow;
@@ -256,36 +428,40 @@ static mcclResult_t proxyGinProcessGfd(mcclGin_t *ginComm, void *collComm, struc
   uint64_t dstOff = gfd->qword[mcclGinProxyGfdDstOff].dstOff.dstOff;
   void *dstHandle = (void *)(uint64_t)gfd->qword[mcclGinProxyGfdDstHandle].dstHandle.dstHandle;
 
-  switch (gfd->qword[mcclGinProxyGfdHeader].header.op & mcclGinProxyOpBaseMask) {
+  switch (gfd->qword[mcclGinProxyGfdHeaderExt].headerExt.op & mcclGinProxyOpBaseMask) {
     case mcclGinProxyOpPut:
       signalOp = mapGfdOpToCollNetOp(gfd);
       if (signalOp == -1) {
         // First cast from 63 bits to 64 bits and then to void * to avoid warnings
-        MCCLCHECK(ginComm->iput(collComm, srcOff, srcHandle, size, dstOff, dstHandle,
-                                targetRank, &state->request));
+        MCCLCHECK(ctx->backendOps->put(ctx, hostGpuCtx->contextId,
+                                       srcOff, srcHandle, size, dstOff, dstHandle,
+                                       targetRank, &state->request));
       } else {
         // reconstruct the signal value from the two qwords
-        signalVal = gfd->qword[mcclGinProxyGfdCompletion].completion.signalValLow;
-        signalVal |= (uint64_t)gfd->qword[mcclGinProxyGfdSignalVal].signalVal.signalValLow2 << 16;
-        signalVal |= (uint64_t)gfd->qword[mcclGinProxyGfdSignalVal].signalVal.signalValHigh << 32;
+        signalVal = extractGfdSignalVal(gfd);
         uint64_t signalOff =
-          gfd->qword[mcclGinProxyGfdCompletion].completion.signalId * sizeof(uint64_t);
-        MCCLCHECK(ginComm->iputSignal(collComm, srcOff, srcHandle, size, dstOff, dstHandle,
-                                      targetRank, signalOff, ctx->signalsGinHandle, signalVal,
-                                      signalOp, &state->request));
+          (hostGpuCtx->contextId * ctx->nSignals +
+           gfd->qword[mcclGinProxyGfdCompletion].completion.signalId) * sizeof(uint64_t);
+        MCCLCHECK(ctx->backendOps->putSignal(ctx, hostGpuCtx->contextId,
+                                             srcOff, srcHandle, size, dstOff,
+                                             dstHandle, targetRank, signalOff,
+                                             ctx->signalsGinHandle, signalVal, signalOp,
+                                             extractGfdRequestedStrong(gfd),
+                                             &state->request));
       }
       break;
     case mcclGinProxyOpGet:
-      if (ginComm->iget == NULL) {
-        WARN("GIN plugin does not support GET");
-        return mcclInvalidUsage;
+      {
+        mcclResult_t result = ctx->backendOps->get(ctx, hostGpuCtx->contextId,
+                                                   srcOff, srcHandle, size, dstOff,
+                                                   dstHandle, targetRank, &state->request);
+        if (result == mcclInvalidUsage) WARN("GIN proxy backend does not support GET");
+        MCCLCHECK(result);
       }
-      MCCLCHECK(ginComm->iget(collComm, srcOff, srcHandle, size, dstOff, dstHandle,
-                              targetRank, &state->request));
       break;
     default:
       WARN("GIN proxy GFD has unsupported op %#lx",
-           (uint64_t)gfd->qword[mcclGinProxyGfdHeader].header.op);
+           (uint64_t)gfd->qword[mcclGinProxyGfdHeaderExt].headerExt.op);
       return mcclInternalError;
   }
   TRACE(MCCL_NET, "GFD submitted into GIN plugin - stateIdx: %lu, request: %p",
@@ -295,65 +471,255 @@ static mcclResult_t proxyGinProcessGfd(mcclGin_t *ginComm, void *collComm, struc
 
 static uint64_t isPowerOfTwo(uint64_t n) { return (n > 0) && ((n & (n - 1)) == 0); }
 
-// Check if the GIN plugin supports DMA-BUF, if so we can try to get the DMA-BUF handle from MUSA,
-// if that fails we fallback to non-DMA-BUF
-static mcclResult_t mcclGinProxyRegMrSym(mcclGin_t *ginComm, struct ginProxyCtx *ctx, void *addr,
-                                         size_t size, int type, int mr_flags, void **mhandle,
-                                         void **ginHandle) {
-  if (type == MCCL_PTR_HOST) {
-    MCCLCHECK(ginComm->regMrSym(ctx->collComm, addr, size, type, mr_flags, mhandle, ginHandle));
-  } else if (type == MCCL_PTR_MUSA) {
-    mcclResult_t dmabufResult = mcclInvalidUsage;
-    if (mcclParamDmaBufEnable() && (ctx->props.ptrSupport & MCCL_PTR_DMABUF)) {
-      mcclResult_t registrationResult = mcclSuccess;
-      int dmabufFd = -1;
-      dmabufResult = getDmaBufFd(addr, size, &dmabufFd);
-      if (dmabufResult == mcclSuccess) {
-        registrationResult = ginComm->regMrSymDmaBuf(ctx->collComm, addr, size, type, 0, dmabufFd,
-                                                     mr_flags, mhandle, ginHandle);
-        close(dmabufFd);
-      }
-      if (registrationResult != mcclSuccess) {
-        dmabufFd = -1;
-        dmabufResult = getDmaBufFd(addr, size, &dmabufFd, true);
-        if (dmabufResult == mcclSuccess) {
-          MCCLCHECK(ginComm->regMrSymDmaBuf(ctx->collComm, addr, size, type, 0, dmabufFd,
-                                            mr_flags, mhandle, ginHandle));
-          close(dmabufFd);
-        }
-      }
+static mcclResult_t mcclGinProxyDestroyContextInternal(struct ginProxyCtx *ctx);
+
+static mcclResult_t proxyBackendDeregister(struct ginProxyCtx *ctx, void *mhandle) {
+  return ctx->rmaBackend->deregMrSym(ctx->collComm, mhandle);
+}
+
+// Device memory registered through the legacy IOVA/VA path is mapped by
+// mt-peermem, which cannot back a buffer larger than 2 GiB when the device page
+// size is 4 KiB. The same buffer registered through DMA-BUF reaches KMD
+// directly and is not affected, so DMA-BUF is the default and IOVA/VA is the
+// fallback. The mechanism is a property of each buffer (pointer type, alignment,
+// allocation shape), so a single setting cannot force it globally:
+// MCCL_DEFAULT_RMA_MR_TYPE only picks which mechanism is tried first for device
+// memory. If the preferred one fails, the other one is tried and the downgrade
+// is logged explicitly.
+enum {
+  MCCL_RMA_MR_TYPE_AUTO = 0,
+  MCCL_RMA_MR_TYPE_DMABUF = 1,
+  MCCL_RMA_MR_TYPE_IOVA = 2,
+};
+
+static const char* mcclRmaMrTypeName(int mrType) {
+  switch (mrType) {
+    case MCCL_RMA_MR_TYPE_DMABUF: return "dmabuf";
+    case MCCL_RMA_MR_TYPE_IOVA: return "iova";
+    default: return "auto";
+  }
+}
+
+static int mcclRmaMrTypeInit() {
+  const char* env = mcclGetEnv("MCCL_DEFAULT_RMA_MR_TYPE");
+  if (env == nullptr || env[0] == '\0' || strcasecmp(env, "auto") == 0) return MCCL_RMA_MR_TYPE_AUTO;
+  if (strcasecmp(env, "dmabuf") == 0) return MCCL_RMA_MR_TYPE_DMABUF;
+  if (strcasecmp(env, "iova") == 0) return MCCL_RMA_MR_TYPE_IOVA;
+  MCCL_WARN_EVENT(MCCL_DOMAIN_CONFIGURATION, MCCL_ALL,
+                  "MCCL_DEFAULT_RMA_MR_TYPE='%s' is not one of auto|dmabuf|iova, using auto", env);
+  return MCCL_RMA_MR_TYPE_AUTO;
+}
+
+// Registration is not a hot path, so the hint is read per call. That keeps the
+// setting observable and testable instead of frozen on first use.
+static int mcclRmaMrType() {
+  return mcclRmaMrTypeInit();
+}
+
+struct mcclRmaMrDmaBufAttempt {
+  mcclResult_t result = mcclInvalidUsage;
+  mcclResult_t exportResult = mcclInvalidUsage;
+  mcclResult_t registrationResult = mcclInvalidUsage;
+};
+
+// Registers device memory through DMA-BUF. A DataDirect mapping can be rejected
+// for ordinary allocations, so the same range is retried as a plain DMA-BUF
+// mapping before giving up on the mechanism.
+static mcclRmaMrDmaBufAttempt mcclRmaTryDmaBufMr(mcclRma_t *rmaBackend, void *collComm,
+                                                 void *addr, size_t size, int type,
+                                                 uint64_t mrFlags, void **mhandle) {
+  mcclRmaMrDmaBufAttempt attempt;
+  int dmabufFd = -1;
+  attempt.exportResult = getDmaBufFd(addr, size, &dmabufFd);
+  if (attempt.exportResult == mcclSuccess) {
+    attempt.registrationResult =
+        rmaBackend->regMrSymDmaBuf(collComm, addr, size, type, 0, dmabufFd, mrFlags, mhandle);
+    if (dmabufFd >= 0) close(dmabufFd);
+    if (attempt.registrationResult == mcclSuccess && *mhandle != nullptr) {
+      attempt.result = mcclSuccess;
+      return attempt;
     }
-    // Fallback to non-DMA-BUF if the DMA-BUF handle is not supported
-    if (dmabufResult != mcclSuccess) {
-      MCCLCHECK(ginComm->regMrSym(ctx->collComm, addr, size, type, mr_flags, mhandle, ginHandle));
-    }
-  } else {
-    return mcclInvalidUsage;
   }
 
+  dmabufFd = -1;
+  mcclResult_t plainExport = getDmaBufFd(addr, size, &dmabufFd, true);
+  if (plainExport == mcclSuccess) {
+    attempt.exportResult = mcclSuccess;
+    attempt.registrationResult =
+        rmaBackend->regMrSymDmaBuf(collComm, addr, size, type, 0, dmabufFd, mrFlags, mhandle);
+    if (dmabufFd >= 0) close(dmabufFd);
+    if (attempt.registrationResult == mcclSuccess && *mhandle != nullptr) {
+      attempt.result = mcclSuccess;
+      return attempt;
+    }
+  }
+
+  attempt.result = attempt.registrationResult == mcclSuccess ? mcclSystemError
+                                                             : attempt.registrationResult;
+  return attempt;
+}
+
+mcclResult_t mcclRmaRegMrSym(mcclRma_t *rmaBackend, void *collComm,
+                             const mcclNetProperties_v12_t *props, void *addr,
+                             size_t size, int type, uint64_t mrFlags, void **mhandle) {
+  if (rmaBackend == nullptr || mhandle == nullptr) return mcclInvalidArgument;
+  *mhandle = nullptr;
+
+  const int mrType = mcclRmaMrType();
+  const char* preferred = mcclRmaMrTypeName(mrType);
+  const char* other = mcclRmaMrTypeName(mrType == MCCL_RMA_MR_TYPE_IOVA ? MCCL_RMA_MR_TYPE_DMABUF
+                                                                        : MCCL_RMA_MR_TYPE_IOVA);
+  const unsigned ptrSupport = props == nullptr ? 0u : (unsigned)props->ptrSupport;
+  const long dmaBufEnable = (long)mcclParamDmaBufEnable();
+  const bool dmaBufAvailable = dmaBufEnable != 0 && (ptrSupport & MCCL_PTR_DMABUF) != 0 &&
+                               rmaBackend->regMrSymDmaBuf != nullptr;
+
+  if (type != MCCL_PTR_HOST && type != MCCL_PTR_MUSA) return mcclInvalidUsage;
+
+  if (type != MCCL_PTR_MUSA) {
+    // Host memory cannot be exported as DMA-BUF in this shape (MUSA only
+    // exports a whole, page-aligned allocation), so the hint applies to device
+    // memory only. The host path is the normal mechanism here.
+    if (mrType == MCCL_RMA_MR_TYPE_DMABUF) {
+      MCCL_FALLBACK_EVENT(MCCL_DOMAIN_MEMORY, MCCL_ALL,
+                          "MCCL_DEFAULT_RMA_MR_TYPE=%s applies to device memory only; "
+                          "registering pointer type %d through the host path: addr=%p size=%zu",
+                          preferred, type, addr, size);
+    }
+    return rmaBackend->regMrSym(collComm, addr, size, type, mrFlags, mhandle);
+  }
+
+  auto tryIova = [&]() -> mcclResult_t {
+    mcclResult_t ret = rmaBackend->regMrSym(collComm, addr, size, type, mrFlags, mhandle);
+    if (ret == mcclSuccess && *mhandle != nullptr) return mcclSuccess;
+    return ret == mcclSuccess ? mcclSystemError : ret;
+  };
+
+  if (mrType == MCCL_RMA_MR_TYPE_IOVA) {
+    mcclResult_t iovaResult = tryIova();
+    if (iovaResult == mcclSuccess) return mcclSuccess;
+    if (!dmaBufAvailable) {
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_MEMORY,
+                       "RMA MR registration failed through the preferred %s and DMA-BUF is "
+                       "unavailable: addr=%p size=%zu result=%d MCCL_DMABUF_ENABLE=%ld "
+                       "ptrSupport=%#x", preferred, addr, size, iovaResult, dmaBufEnable,
+                       ptrSupport);
+      return iovaResult;
+    }
+    MCCL_FALLBACK_EVENT(MCCL_DOMAIN_MEMORY, MCCL_ALL,
+                        "MCCL_DEFAULT_RMA_MR_TYPE=%s failed; retrying with %s: addr=%p "
+                        "size=%zu iovaResult=%d", preferred, other, addr, size, iovaResult);
+    mcclRmaMrDmaBufAttempt dmabufAttempt =
+        mcclRmaTryDmaBufMr(rmaBackend, collComm, addr, size, type, mrFlags, mhandle);
+    if (dmabufAttempt.result == mcclSuccess) return mcclSuccess;
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_MEMORY,
+                     "RMA MR registration failed through both %s and %s: addr=%p size=%zu "
+                     "iovaResult=%d exportResult=%d registrationResult=%d", preferred, other,
+                     addr, size, iovaResult, dmabufAttempt.exportResult,
+                     dmabufAttempt.registrationResult);
+    return dmabufAttempt.result;
+  }
+
+  // auto and explicit dmabuf both try DMA-BUF first, then downgrade to IOVA.
+  if (!dmaBufAvailable) {
+    MCCL_FALLBACK_EVENT(MCCL_DOMAIN_MEMORY, MCCL_ALL,
+                        "RMA MR falling back to %s because DMA-BUF is unavailable: addr=%p "
+                        "size=%zu preferred=%s MCCL_DMABUF_ENABLE=%ld ptrSupport=%#x "
+                        "backendSupportsDmaBuf=%d", other, addr, size, preferred, dmaBufEnable,
+                        ptrSupport, rmaBackend->regMrSymDmaBuf != nullptr);
+    mcclResult_t iovaResult = tryIova();
+    if (iovaResult != mcclSuccess) {
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_MEMORY,
+                       "RMA MR registration through %s failed: addr=%p size=%zu result=%d",
+                       other, addr, size, iovaResult);
+    }
+    return iovaResult;
+  }
+
+  mcclRmaMrDmaBufAttempt dmabufAttempt =
+      mcclRmaTryDmaBufMr(rmaBackend, collComm, addr, size, type, mrFlags, mhandle);
+  if (dmabufAttempt.result == mcclSuccess) return mcclSuccess;
+
+  MCCL_FALLBACK_EVENT(MCCL_DOMAIN_MEMORY, MCCL_ALL,
+                      "RMA MR falling back to %s because %s registration failed: addr=%p "
+                      "size=%zu preferred=%s exportResult=%d registrationResult=%d", other,
+                      preferred, addr, size, preferred, dmabufAttempt.exportResult,
+                      dmabufAttempt.registrationResult);
+  mcclResult_t iovaResult = tryIova();
+  if (iovaResult != mcclSuccess) {
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_MEMORY,
+                     "RMA MR registration failed through both %s and %s: addr=%p size=%zu "
+                     "exportResult=%d registrationResult=%d iovaResult=%d", preferred, other,
+                     addr, size, dmabufAttempt.exportResult,
+                     dmabufAttempt.registrationResult, iovaResult);
+  }
+  return iovaResult;
+}
+
+static mcclResult_t mcclGinProxyRegMrSym(struct ginProxyCtx *ctx, void *addr, size_t size,
+                                         int type, int mr_flags, void **mhandle,
+                                         void **ginHandle) {
+  MCCLCHECK(mcclRmaRegMrSym(ctx->rmaBackend, ctx->collComm, &ctx->props, addr, size, type,
+                            (uint64_t)mr_flags, mhandle));
+  *ginHandle = *mhandle;
   return mcclSuccess;
 }
 
-mcclResult_t mcclGinProxyCreateContext(struct mcclComm *comm, void *collComm, int devId,
-                                       int nSignals, int nCounters, void **outGinCtx,
-                                       mcclNetDeviceHandle_v11_t **outDevHandle) {
-  mcclGin_t *ginComm = (mcclGin_t *)comm->sharedRes->ginState.mcclGin;
-
+static mcclResult_t mcclGinProxyCreateContextInternal(
+    struct mcclComm *comm, mcclRma_t *rmaBackend,
+    void *collComm, int devId, int nSignals, int nCounters,
+    int nContexts, const mcclGinRuntimeProperties *properties, int trafficClass,
+    void **outGinCtx, mcclNetDeviceHandle_v11_t **outDevHandle) {
+  if (comm == nullptr || rmaBackend == nullptr || collComm == nullptr ||
+      nSignals < 0 || nCounters < 0 ||
+      nSignals > MCCL_GIN_PROXY_MAX_COMPLETION_INDICES ||
+      nCounters > MCCL_GIN_PROXY_MAX_COMPLETION_INDICES ||
+      nContexts <= 0 || outGinCtx == nullptr || outDevHandle == nullptr) {
+    WARN("GIN Proxy context configuration is invalid: signals=%d counters=%d contexts=%d "
+         "maxCompletionIndices=%d",
+         nSignals, nCounters, nContexts,
+         MCCL_GIN_PROXY_MAX_COMPLETION_INDICES);
+    return mcclInvalidArgument;
+  }
+  *outGinCtx = nullptr;
+  *outDevHandle = nullptr;
+  if (properties == nullptr || properties->backendVersion < 0 ||
+      properties->rankStride <= 0 ||
+      (!properties->supportsCustomStride && properties->rankStride != 1)) {
+    return mcclInvalidArgument;
+  }
   if (!mcclGdrCopy)
     INFO(MCCL_NET, "GIN Proxy will not be using GDRCopy");
 
+  mcclResult_t ret = mcclSuccess;
   struct ginProxyCtx *proxyCtx = NULL;
-  MCCLCHECK(mcclCalloc(&proxyCtx, 1));
+  struct ginProxyHostGpuCtx *hostGpuCtx = NULL;
+  mcclGinProxyGpuCtx_t *devGpuCtx_h = NULL;
+  mcclGinProxyGpuCtx_t *devGpuCtx_d = NULL;
+  mcclNetDeviceHandle_v11_t *devHandle = NULL;
+  uint64_t queueSize = 0;
+  uint32_t maxRequests = 0;
+  size_t signalsBufSize = 0;
+  size_t signalsAllocSize = 0;
+  size_t queuesLength = 0;
+  mcclRmaConfig_t config = {nContexts, trafficClass, properties->rankStride};
+  MCCLCHECKGOTO(mcclCalloc(&proxyCtx, 1), ret, fail);
 
   proxyCtx->comm = comm;
   proxyCtx->collComm = collComm;
+  proxyCtx->rmaBackend = rmaBackend;
+  proxyCtx->backendOps = &rmaBackendOps;
+  proxyCtx->nContexts = nContexts;
   proxyCtx->nSignals = nSignals;
   proxyCtx->nCounters = nCounters;
 
+  MCCLCHECKGOTO(proxyCtx->rmaBackend->createContext(collComm, &config, &proxyCtx->rmaCtx),
+                ret, fail);
+
   // Sanitize the queue size
-  MCCLCHECK(ginComm->getProperties(devId, &proxyCtx->props));
-  uint64_t queueSize = mcclParamGinProxyQueueSize();
-  uint32_t maxRequests = MCCL_NET_MAX_REQUESTS * proxyCtx->props.maxRecvs;
+  MCCLCHECKGOTO(proxyCtx->rmaBackend->getProperties(devId, &proxyCtx->props), ret, fail);
+  queueSize = mcclParamGinProxyQueueSize();
+  maxRequests = MCCL_NET_MAX_REQUESTS * proxyCtx->props.maxRecvs;
   if (queueSize == -1) {
     queueSize = maxRequests;
   }
@@ -377,56 +743,68 @@ mcclResult_t mcclGinProxyCreateContext(struct mcclComm *comm, void *collComm, in
   }
 
   // Allocate the counters on the GPU or CPU depending on GDR
-  MCCLCHECK(allocMemCPUAccessible(&proxyCtx->counters, &proxyCtx->countersDev, nCounters,
-                                  MU_MEMHOSTALLOC_WRITECOMBINED,
-                                  &proxyCtx->countersGdrHandle));
+  MCCLCHECKGOTO(allocMemCPUAccessible(&proxyCtx->counters, &proxyCtx->countersDev,
+                                      (size_t)nCounters * nContexts,
+                                      MU_MEMHOSTALLOC_WRITECOMBINED,
+                                      &proxyCtx->countersGdrHandle), ret, fail);
 
   // Allocate the signals on the GPU and then register the memory region with the GIN plugin.
   // Enforcing strong ordering on the signals mr is vital to ensure ordering between puts and
   // signals.
-  size_t signalsBufSize = nSignals * sizeof(uint64_t);
-  size_t signalsAllocSize = signalsBufSize;
+  signalsBufSize = (size_t)nSignals * nContexts * sizeof(uint64_t);
+  signalsAllocSize = signalsBufSize;
   ALIGN_SIZE(signalsAllocSize, (size_t)sysconf(_SC_PAGESIZE));
-  MCCLCHECK(mcclMuMemAlloc((void **)&proxyCtx->signalsDev, &proxyCtx->signalsCumemhandle,
-                           MU_MEM_HANDLE_TYPE_NONE, signalsAllocSize));
-  MUSACHECK(musaMemset(proxyCtx->signalsDev, 0, signalsAllocSize));
-  MCCLCHECK(mcclGinProxyRegMrSym(ginComm, proxyCtx, proxyCtx->signalsDev, signalsAllocSize,
-                                 MCCL_PTR_MUSA, MCCL_NET_MR_FLAG_FORCE_SO,
-                                 &proxyCtx->signalsMhandle, &proxyCtx->signalsGinHandle));
+  MCCLCHECKGOTO(mcclMuMemAlloc((void **)&proxyCtx->signalsDev, &proxyCtx->signalsCumemhandle,
+                               MU_MEM_HANDLE_TYPE_NONE, signalsAllocSize), ret, fail);
+  MUSACHECKGOTO(musaMemset(proxyCtx->signalsDev, 0, signalsAllocSize), ret, fail);
+  MCCLCHECKGOTO(mcclGinProxyRegMrSym(proxyCtx, proxyCtx->signalsDev, signalsAllocSize,
+                                     MCCL_PTR_MUSA, MCCL_NET_MR_FLAG_FORCE_SO,
+                                     &proxyCtx->signalsMhandle, &proxyCtx->signalsGinHandle),
+                  ret, fail);
 
-  MCCLCHECK(mcclCalloc(&proxyCtx->hostGpuCtx, 1));
-  struct ginProxyHostGpuCtx *hostGpuCtx = proxyCtx->hostGpuCtx;
-  hostGpuCtx->queueSize = queueSize;
-  size_t queuesLength = hostGpuCtx->queueSize * comm->nRanks;
-  MCCLCHECK(mcclCalloc(&hostGpuCtx->states, queuesLength));
-  MCCLCHECK(mcclCalloc(&hostGpuCtx->cisShadow, comm->nRanks));
-  MCCLCHECK(mcclCalloc(&hostGpuCtx->sis, comm->nRanks));
-  MCCLCHECK(mcclCalloc(&hostGpuCtx->inlines, queuesLength));
-  MCCLCHECK(mcclGinProxyRegMrSym(ginComm, proxyCtx, hostGpuCtx->inlines,
+  MCCLCHECKGOTO(mcclCalloc(&proxyCtx->hostGpuCtx, nContexts), ret, fail);
+  MCCLCHECKGOTO(mcclCalloc(&devGpuCtx_h, nContexts), ret, fail);
+  MCCLCHECKGOTO(mcclMusaCalloc(&proxyCtx->pisDev,
+                               (size_t)nContexts * comm->nRanks), ret, fail);
+  for (int contextId = 0; contextId < nContexts; contextId++) {
+    hostGpuCtx = proxyCtx->hostGpuCtx + contextId;
+    mcclGinProxyGpuCtx_t *devGpuCtx = devGpuCtx_h + contextId;
+    hostGpuCtx->contextId = contextId;
+    hostGpuCtx->queueSize = queueSize;
+    hostGpuCtx->flushesAllPutsOnAnySignal =
+        properties->flushesAllPutsOnAnySignal ? 1 : 0;
+    queuesLength = hostGpuCtx->queueSize * comm->nRanks;
+    MCCLCHECKGOTO(mcclCalloc(&hostGpuCtx->states, queuesLength), ret, fail);
+    MCCLCHECKGOTO(mcclCalloc(&hostGpuCtx->cisShadow, comm->nRanks), ret, fail);
+    MCCLCHECKGOTO(mcclCalloc(&hostGpuCtx->sis, comm->nRanks), ret, fail);
+    MCCLCHECKGOTO(mcclCalloc(&hostGpuCtx->inlines, queuesLength), ret, fail);
+    MCCLCHECKGOTO(mcclGinProxyRegMrSym(proxyCtx, hostGpuCtx->inlines,
                                        queuesLength * sizeof(uint64_t), MCCL_PTR_HOST, 0,
-                                       &hostGpuCtx->inlinesMhandle, &hostGpuCtx->inlinesGinHandle));
+                                       &hostGpuCtx->inlinesMhandle,
+                                       &hostGpuCtx->inlinesGinHandle), ret, fail);
 
-  mcclGinProxyGpuCtx_t devGpuCtx_h;
-  devGpuCtx_h.nranks = comm->nRanks;
-  devGpuCtx_h.queueSize = hostGpuCtx->queueSize;
-  devGpuCtx_h.counters = proxyCtx->countersDev;
-  devGpuCtx_h.signals = proxyCtx->signalsDev;
-  MCCLCHECK(mcclMusaCalloc(&devGpuCtx_h.pis, comm->nRanks));
+    devGpuCtx->nranks = comm->nRanks;
+    devGpuCtx->queueSize = hostGpuCtx->queueSize;
+    devGpuCtx->counters = proxyCtx->countersDev + (size_t)contextId * nCounters;
+    devGpuCtx->signals = proxyCtx->signalsDev + (size_t)contextId * nSignals;
+    devGpuCtx->flushesAllPutsOnAnySignal =
+        properties->flushesAllPutsOnAnySignal ? 1 : 0;
+    devGpuCtx->pis = proxyCtx->pisDev + (size_t)contextId * comm->nRanks;
 
-  // Allocate the GFD queues, CIs, counters, signals and test/wait variables on the either the CPU
-  // or GPU.
-  MCCLCHECK(allocMemCPUAccessible(&hostGpuCtx->queues, &devGpuCtx_h.queues, queuesLength, 0,
-                                        NULL, true /*forceHost*/));
-  MCCLCHECK(allocMemCPUAccessible(&hostGpuCtx->cis, &devGpuCtx_h.cis, comm->nRanks,
-                                        MU_MEMHOSTALLOC_WRITECOMBINED, &hostGpuCtx->cisGdrHandle));
+    MCCLCHECKGOTO(allocMemCPUAccessible(&hostGpuCtx->queues, &devGpuCtx->queues,
+                                        queuesLength, 0, NULL, true /*forceHost*/),
+                  ret, fail);
+    MCCLCHECKGOTO(allocMemCPUAccessible(&hostGpuCtx->cis, &devGpuCtx->cis,
+                                        comm->nRanks, MU_MEMHOSTALLOC_WRITECOMBINED,
+                                        &hostGpuCtx->cisGdrHandle), ret, fail);
+  }
 
-  mcclGinProxyGpuCtx_t *devGpuCtx_d = NULL;
-  MCCLCHECK(mcclMusaCalloc(&devGpuCtx_d, 1));
-  // Copy the proxy's devGpuCtx to the GPU
-  MCCLCHECK(mcclMusaMemcpy(devGpuCtx_d, &devGpuCtx_h, 1));
+  MCCLCHECKGOTO(mcclMusaCalloc(&devGpuCtx_d, nContexts), ret, fail);
+  MCCLCHECKGOTO(mcclMusaMemcpy(devGpuCtx_d, devGpuCtx_h, nContexts), ret, fail);
+  free(devGpuCtx_h);
+  devGpuCtx_h = NULL;
 
-  mcclNetDeviceHandle_v11_t *devHandle = NULL;
-  MCCLCHECK(mcclCalloc(&devHandle, 1));
+  MCCLCHECKGOTO(mcclCalloc(&devHandle, 1), ret, fail);
   devHandle->netDeviceType = MCCL_NET_DEVICE_GIN_PROXY;
   devHandle->netDeviceVersion = MCCL_GIN_PROXY_VERSION;
   devHandle->handle = (void *)devGpuCtx_d;
@@ -439,6 +817,35 @@ mcclResult_t mcclGinProxyCreateContext(struct mcclComm *comm, void *collComm, in
   *outGinCtx = proxyCtx;
 
   return mcclSuccess;
+
+fail:
+  free(devGpuCtx_h);
+  // Transfer allocations made before devHandle publication into ctx so the
+  // normal inverse path can unwind every partial create state.
+  if (proxyCtx != NULL && proxyCtx->devHandle == NULL && devGpuCtx_d != NULL) {
+    mcclNetDeviceHandle_v11_t *partialHandle = NULL;
+    if (mcclCalloc(&partialHandle, 1) == mcclSuccess) {
+      partialHandle->handle = devGpuCtx_d;
+      proxyCtx->devHandle = partialHandle;
+      devGpuCtx_d = NULL;
+    }
+  }
+  if (devGpuCtx_d != NULL) mcclMusaFree(devGpuCtx_d);
+  if (proxyCtx != NULL) mcclGinProxyDestroyContextInternal(proxyCtx);
+  if (outGinCtx != NULL) *outGinCtx = NULL;
+  if (outDevHandle != NULL) *outDevHandle = NULL;
+  return ret;
+}
+
+mcclResult_t mcclGinProxyCreateRmaContext(
+    struct mcclComm *comm, mcclRma_t *rmaBackend, void *collComm, int devId,
+    int nSignals, int nCounters, int nContexts,
+    const mcclGinRuntimeProperties *properties,
+    int trafficClass, void **outGinCtx,
+    mcclNetDeviceHandle_v11_t **outDevHandle) {
+  return mcclGinProxyCreateContextInternal(comm, rmaBackend, collComm, devId,
+                                            nSignals, nCounters, nContexts, properties,
+                                            trafficClass, outGinCtx, outDevHandle);
 }
 
 mcclResult_t mcclGinProxyResetSignalsCounters(void *ginCtx, uint32_t signal0, int nSignals,
@@ -452,41 +859,35 @@ mcclResult_t mcclGinProxyResetSignalsCounters(void *ginCtx, uint32_t signal0, in
     return mcclInvalidArgument;
   }
 
-  if (nSignals != 0) {
-    MUSACHECK(musaMemset(ctx->signalsDev + signal0, 0,
-                         (size_t)nSignals * sizeof(*ctx->signalsDev)));
-  }
-  if (nCounters != 0) {
-    // The proxy thread updates the CPU mapping while device code reads the
-    // device mapping. Clear both views when GDRCopy is enabled.
-    memset(ctx->counters + counter0, 0,
-           (size_t)nCounters * sizeof(*ctx->counters));
-    if (ctx->countersGdrHandle != nullptr) {
-      MUSACHECK(musaMemset(ctx->countersDev + counter0, 0,
-                           (size_t)nCounters * sizeof(*ctx->countersDev)));
+  for (int contextId = 0; contextId < ctx->nContexts; contextId++) {
+    if (nSignals != 0) {
+      MUSACHECK(musaMemset(
+          ctx->signalsDev + (size_t)contextId * ctx->nSignals + signal0, 0,
+          (size_t)nSignals * sizeof(*ctx->signalsDev)));
+    }
+    if (nCounters != 0) {
+      // The proxy thread updates the CPU mapping while device code reads the
+      // device mapping. Clear both views when GDRCopy is enabled.
+      uint64_t *counters =
+          ctx->counters + (size_t)contextId * ctx->nCounters + counter0;
+      memset(counters, 0, (size_t)nCounters * sizeof(*ctx->counters));
+      if (ctx->countersGdrHandle != nullptr) {
+        MUSACHECK(musaMemset(
+            ctx->countersDev + (size_t)contextId * ctx->nCounters + counter0, 0,
+            (size_t)nCounters * sizeof(*ctx->countersDev)));
+      }
     }
   }
   return mcclSuccess;
 }
 
-mcclResult_t mcclGinProxyRegister(mcclGin_t *ginComm, void *ginCtx, void *addr, size_t size,
-                                  int type, int mr_flags, void **mhandle, void **ginHandle) {
-  struct ginProxyCtx *ctx = (struct ginProxyCtx *)ginCtx;
-  // Register the memory region with the GIN plugin
-  MCCLCHECK(mcclGinProxyRegMrSym(ginComm, ctx, addr, size, type, mr_flags, mhandle, ginHandle));
-  return mcclSuccess;
-}
+static mcclResult_t mcclGinProxyDestroyContextInternal(struct ginProxyCtx *ctx) {
+  if (!ctx) return mcclSuccess;
 
-mcclResult_t mcclGinProxyDeregister(mcclGin_t *ginComm, void *ginCtx, void *mhandle) {
-  struct ginProxyCtx *ctx = (struct ginProxyCtx *)ginCtx;
-  // Deregister the memory region with the GIN plugin
-  MCCLCHECK(ginComm->deregMrSym(ctx->collComm, mhandle));
-  return mcclSuccess;
-}
-
-mcclResult_t mcclGinProxyDestroyContext(mcclGin_t *ginComm, void *ginCtx) {
-  if (!ginCtx) return mcclSuccess;
-  struct ginProxyCtx *ctx = (struct ginProxyCtx *)ginCtx;
+  if (ctx->rmaCtx != nullptr) {
+    MCCLCHECK(ctx->rmaBackend->destroyContext(ctx->rmaCtx));
+    ctx->rmaCtx = nullptr;
+  }
 
   // Free counters
   if (ctx) {
@@ -494,23 +895,25 @@ mcclResult_t mcclGinProxyDestroyContext(mcclGin_t *ginComm, void *ginCtx) {
       freeMemCPUAccessible(ctx->counters, ctx->countersGdrHandle);
 
     // Free signals
-    if (ginComm && ctx->collComm && ctx->signalsMhandle)
-      ginComm->deregMrSym(ctx->collComm, ctx->signalsMhandle);
+    if (ctx->collComm && ctx->signalsMhandle)
+      proxyBackendDeregister(ctx, ctx->signalsMhandle);
     if (ctx->signalsDev) mcclMuMemFree(ctx->signalsDev);
 
     // Free hostGpuCtx and its allocations
-    struct ginProxyHostGpuCtx *hostGpuCtx = ctx->hostGpuCtx;
-    if (hostGpuCtx) {
-      if (hostGpuCtx->cisShadow) free(hostGpuCtx->cisShadow);
-      if (hostGpuCtx->sis) free(hostGpuCtx->sis);
-      if (hostGpuCtx->states) free(hostGpuCtx->states);
-      if (hostGpuCtx->inlines) free(hostGpuCtx->inlines);
-      if (ginComm && ctx->collComm && hostGpuCtx->inlinesMhandle)
-        ginComm->deregMrSym(ctx->collComm, hostGpuCtx->inlinesMhandle);
-      if (hostGpuCtx->queues) freeMemCPUAccessible(hostGpuCtx->queues, NULL);
-      if (hostGpuCtx->cis || hostGpuCtx->cisGdrHandle)
-        freeMemCPUAccessible(hostGpuCtx->cis, hostGpuCtx->cisGdrHandle);
-      free(hostGpuCtx);
+    if (ctx->hostGpuCtx) {
+      for (int contextId = 0; contextId < ctx->nContexts; contextId++) {
+        struct ginProxyHostGpuCtx *hostGpuCtx = ctx->hostGpuCtx + contextId;
+        if (hostGpuCtx->cisShadow) free(hostGpuCtx->cisShadow);
+        if (hostGpuCtx->sis) free(hostGpuCtx->sis);
+        if (hostGpuCtx->states) free(hostGpuCtx->states);
+        if (hostGpuCtx->inlines) free(hostGpuCtx->inlines);
+        if (ctx->collComm && hostGpuCtx->inlinesMhandle)
+          proxyBackendDeregister(ctx, hostGpuCtx->inlinesMhandle);
+        if (hostGpuCtx->queues) freeMemCPUAccessible(hostGpuCtx->queues, NULL);
+        if (hostGpuCtx->cis || hostGpuCtx->cisGdrHandle)
+          freeMemCPUAccessible(hostGpuCtx->cis, hostGpuCtx->cisGdrHandle);
+      }
+      free(ctx->hostGpuCtx);
     }
 
     mcclNetDeviceHandle_v11_t *devHandle = (mcclNetDeviceHandle_v11_t *)ctx->devHandle;
@@ -518,6 +921,7 @@ mcclResult_t mcclGinProxyDestroyContext(mcclGin_t *ginComm, void *ginCtx) {
       if (devHandle->handle) mcclMusaFree((void *)devHandle->handle);
       free(devHandle);
     }
+    if (ctx->pisDev) mcclMusaFree(ctx->pisDev);
 
     free(ctx);
   }
@@ -525,28 +929,50 @@ mcclResult_t mcclGinProxyDestroyContext(mcclGin_t *ginComm, void *ginCtx) {
   return mcclSuccess;
 }
 
-mcclResult_t mcclGinProxyProgress(mcclGin_t *ginComm, void *ginCtx) {
+mcclResult_t mcclGinProxyRegisterRma(void *ginCtx, void *addr, size_t size, int type,
+                                     int mrFlags, void **mhandle, void **ginHandle) {
   struct ginProxyCtx *ctx = (struct ginProxyCtx *)ginCtx;
-
-  MCCLCHECK(proxyGinPollCompletions(ginComm, ctx->collComm, ctx, ctx->hostGpuCtx));
-  for (int targetRank = 0; targetRank < ctx->comm->nRanks; targetRank++) {
-    // Poll on the GFD queue
-    mcclGinProxyGfd_t gfd;
-    struct ginProxyGfdState *state = NULL;
-    if (proxyGinPollGfd(ctx, ctx->hostGpuCtx, targetRank, &gfd, &state)) {
-      mcclResult_t ret =
-        proxyGinProcessGfd(ginComm, ctx->collComm, ctx, ctx->hostGpuCtx, targetRank, &gfd, state);
-      if (ret) ctx->hasError = ret;
-      MCCLCHECK(ret);
-    }
-    if (ginComm->ginProgress) ginComm->ginProgress(ctx->collComm);
-  }
-
-  return mcclSuccess;
+  if (ctx == nullptr || ctx->rmaBackend == nullptr) return mcclInvalidArgument;
+  return mcclGinProxyRegMrSym(ctx, addr, size, type, mrFlags, mhandle, ginHandle);
 }
 
-mcclResult_t mcclGinProxyQueryLastError(mcclGin_t *ginComm, void *ginCtx, bool *hasError) {
+mcclResult_t mcclGinProxyDeregisterRma(void *ginCtx, void *mhandle) {
   struct ginProxyCtx *ctx = (struct ginProxyCtx *)ginCtx;
+  if (ctx == nullptr || ctx->rmaBackend == nullptr) return mcclInvalidArgument;
+  return proxyBackendDeregister(ctx, mhandle);
+}
+
+mcclResult_t mcclGinProxyDestroyRmaContext(void *ginCtx) {
+  if (ginCtx == nullptr) return mcclSuccess;
+  struct ginProxyCtx *ctx = (struct ginProxyCtx *)ginCtx;
+  if (ctx->rmaBackend == nullptr) return mcclInvalidArgument;
+  return mcclGinProxyDestroyContextInternal(ctx);
+}
+
+mcclResult_t mcclGinProxyProgressRma(void *ginCtx) {
+  struct ginProxyCtx *ctx = (struct ginProxyCtx *)ginCtx;
+  if (ctx == nullptr || ctx->rmaBackend == nullptr) return mcclInvalidArgument;
+  for (int contextId = 0; contextId < ctx->nContexts; contextId++) {
+    struct ginProxyHostGpuCtx *hostGpuCtx = ctx->hostGpuCtx + contextId;
+    MCCLCHECK(proxyGinPollCompletions(ctx, hostGpuCtx));
+    for (int targetRank = 0; targetRank < ctx->comm->nRanks; targetRank++) {
+      mcclGinProxyGfd_t gfd;
+      struct ginProxyGfdState *state = NULL;
+      if (proxyGinPollGfd(ctx, hostGpuCtx, targetRank, &gfd, &state)) {
+        mcclResult_t ret = proxyGinProcessGfd(ctx, hostGpuCtx, targetRank, &gfd, state);
+        if (ret) ctx->hasError = ret;
+        MCCLCHECK(ret);
+      }
+    }
+  }
+  return ctx->backendOps->progress(ctx);
+}
+
+mcclResult_t mcclGinProxyQueryLastErrorRma(void *ginCtx, bool *hasError) {
+  struct ginProxyCtx *ctx = (struct ginProxyCtx *)ginCtx;
+  if (ctx == nullptr || ctx->rmaBackend == nullptr) return mcclInvalidArgument;
   *hasError = ctx->hasError;
+  if (ctx->hasError == mcclSuccess && ctx->rmaBackend->queryLastError != nullptr)
+    MCCLCHECK(ctx->rmaBackend->queryLastError(ctx->rmaCtx, hasError));
   return mcclSuccess;
 }

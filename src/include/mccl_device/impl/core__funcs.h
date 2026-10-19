@@ -46,6 +46,45 @@ MCCL_HOST_DEVICE_INLINE mcclTeam mcclTeamRail(mcclDevComm const& comm) {
 }
 #endif
 
+#if __cplusplus
+// The physical GIN group is explicit in DevComm. It currently matches the
+// topology rail team for RAIL connections and the world team for FULL
+// connections. Keeping it separate allows a later custom logical-context
+// stride without changing physical connectivity.
+MCCL_HOST_DEVICE_INLINE mcclTeam mcclTeamGinConnection(mcclDevComm const& comm) {
+  mcclTeam ans;
+  // Zero is retained as the ABI-compatible value for older host-created
+  // fixtures. Runtime-created DevComm always publishes the explicit fields.
+  if (comm.ginConnectionSize <= 0 || comm.ginConnectionStride <= 0) {
+    ans.nRanks = comm.ginIsRailed ? mccl::utility::idivFast32(
+        comm.nRanks, comm.lsaSize, comm.lsaSize_rcp32) : comm.nRanks;
+    ans.rank = comm.ginIsRailed ? mccl::utility::idivFast32(
+        comm.rank, comm.lsaSize, comm.lsaSize_rcp32) : comm.rank;
+    ans.stride = comm.ginIsRailed ? comm.lsaSize : 1;
+  } else {
+    ans.nRanks = comm.ginConnectionSize;
+    ans.rank = comm.ginConnectionRank;
+    ans.stride = comm.ginConnectionStride;
+  }
+  return ans;
+}
+
+// Logical team selected for a custom-stride GIN context.  For FULL/RAIL this
+// is identical to the physical connection team; for custom stride it is a
+// dense subset of world ranks while handles remain on the physical team.
+MCCL_HOST_DEVICE_INLINE mcclTeam mcclTeamGinContext(mcclDevComm const& comm) {
+  mcclTeam physical = mcclTeamGinConnection(comm);
+  mcclTeam ans = physical;
+  int logicalStride = comm.ginContextStride > 0 ? comm.ginContextStride : physical.stride;
+  if (logicalStride >= physical.stride && logicalStride % physical.stride == 0) {
+    ans.nRanks = comm.nRanks / logicalStride;
+    ans.rank = comm.rank / logicalStride;
+    ans.stride = logicalStride;
+  }
+  return ans;
+}
+#endif
+
 MCCL_HOST_DEVICE_INLINE bool mcclTeamRankIsMember(mcclTeam_t a, mcclTeam_t b, int brank) {
   int wrank = (brank - b.rank)*b.stride;
   uint32_t adelta = wrank/a.stride;
@@ -108,6 +147,7 @@ MCCL_HOST_DEVICE_INLINE int mcclTeamRankInDifference(mcclTeam_t parent, mcclTeam
 
 #ifdef __MUSACC__
 MCCL_DEVICE_INLINE void* mcclGetLocalPointer(mcclWindow_t w, size_t offset) {
+  if (mccl::utility::loadConst(&w->winFlags) & MCCL_WIN_GIN_ONLY) return nullptr;
   char* base = mccl::utility::loadConst(&w->lsaFlatBase);
   uint32_t stride4G = mccl::utility::loadConst(&w->stride4G);
   int i = mccl::utility::loadConst(&w->lsaRank);
@@ -116,7 +156,35 @@ MCCL_DEVICE_INLINE void* mcclGetLocalPointer(mcclWindow_t w, size_t offset) {
 #endif
 
 #ifdef __MUSACC__
+// Local VA signal access is independent of LSA. Fake-UVA host overlays are
+// RDMA-only: they are deliberately not GPU-dereferenceable.
+MCCL_DEVICE_INLINE uint64_t* mcclGinLocalSignalPointer(mcclWindow_t w, size_t offset) {
+  size_t relative = offset + 4096*size_t(w->ginOffset4K);
+  if (w->ginMultiSegmentWins != nullptr) {
+    int i = 0;
+    for (; i < w->numSegments; ++i) {
+      const auto& segment = w->ginMultiSegmentWins[i];
+      if (relative < segment.segmentSize) {
+        if (segment.memType != MU_MEM_LOCATION_TYPE_DEVICE ||
+            sizeof(uint64_t) > segment.segmentSize - relative) return nullptr;
+        break;
+      }
+      relative -= segment.segmentSize;
+    }
+    if (i == w->numSegments) return nullptr;
+  }
+  if (offset % alignof(uint64_t)) return nullptr;
+  if (w->winFlags & MCCL_WIN_GIN_ONLY) {
+    if (w->localBase == nullptr) return nullptr;
+    return (uint64_t*)(w->localBase + offset);
+  }
+  return (uint64_t*)mcclGetLocalPointer(w, offset);
+}
+#endif
+
+#ifdef __MUSACC__
 MCCL_DEVICE_INLINE void* mcclGetLsaPointer(mcclWindow_t w, size_t offset, int peer) {
+  if (mccl::utility::loadConst(&w->winFlags) & MCCL_WIN_GIN_ONLY) return nullptr;
   char* base = mccl::utility::loadConst(&w->lsaFlatBase);
   uint32_t stride4G = mccl::utility::loadConst(&w->stride4G);
   int i = peer;
@@ -126,6 +194,7 @@ MCCL_DEVICE_INLINE void* mcclGetLsaPointer(mcclWindow_t w, size_t offset, int pe
 
 #ifdef __MUSACC__
 MCCL_DEVICE_INLINE void* mcclGetPeerPointer(mcclWindow_t w, size_t offset, int peer) {
+  if (mccl::utility::loadConst(&w->winFlags) & MCCL_WIN_GIN_ONLY) return nullptr;
   char* base = mccl::utility::loadConst(&w->lsaFlatBase);
   uint32_t stride4G = mccl::utility::loadConst(&w->stride4G);
   int worldRank = mccl::utility::loadConst(&w->worldRank);
@@ -137,6 +206,7 @@ MCCL_DEVICE_INLINE void* mcclGetPeerPointer(mcclWindow_t w, size_t offset, int p
 
 #ifdef __MUSACC__
 MCCL_DEVICE_INLINE void* mcclGetPeerPointer(mcclWindow_t w, size_t offset, mcclTeam tm, int peer) {
+  if (mccl::utility::loadConst(&w->winFlags) & MCCL_WIN_GIN_ONLY) return nullptr;
   char* base = mccl::utility::loadConst(&w->lsaFlatBase);
   uint32_t stride4G = mccl::utility::loadConst(&w->stride4G);
   int lsaRank = mccl::utility::loadConst(&w->lsaRank);
@@ -147,6 +217,7 @@ MCCL_DEVICE_INLINE void* mcclGetPeerPointer(mcclWindow_t w, size_t offset, mcclT
 
 #ifdef __MUSACC__
 MCCL_DEVICE_INLINE void* mcclGetMultimemPointer(mcclWindow_t w, size_t offset, mcclMultimemHandle mm) {
+  if (mccl::utility::loadConst(&w->winFlags) & MCCL_WIN_GIN_ONLY) return nullptr;
   void* ptr = mm.mcBasePtr;
   ptr = reinterpret_cast<char(*)[4096]>(ptr) + mccl::utility::loadConst(&w->mcOffset4K);
   return (void*)((char*)ptr + offset);

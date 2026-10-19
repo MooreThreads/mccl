@@ -1,9 +1,4 @@
 /*************************************************************************
- * This file has been modified by Moore Threads Technology Co., Ltd.
- * Modifications for MCCL are Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
- ************************************************************************/
-
-/*************************************************************************
  * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -16,19 +11,18 @@
 #include "../utility.h"
 
 #ifdef __MUSACC__
-template<typename Coop>
+template <typename Coop>
 struct mcclBarrierSession_internal {
   Coop coop;
   mccl::utility::Optional<mcclGin> gin;
   mccl::utility::Optional<mcclLsaBarrierSession<Coop>> innerLsaBar;
-  mccl::utility::Optional<mcclGinBarrierSession<Coop>> outerGinBar;
+  mccl::utility::Optional<mcclGinBarrierSession<Coop>> outerRailGinBar;
+  mccl::utility::Optional<mcclGinBarrierSession<Coop>> outerDenseGinBar;
 
-  template<typename GinInit, typename InnerInit, typename OuterInit>
-  MCCL_DEVICE_INLINE mcclBarrierSession_internal(
-      Coop coop, GinInit ginInit, InnerInit innerInit, OuterInit outerInit
-    ):
-    coop(coop), gin{ginInit}, innerLsaBar{innerInit}, outerGinBar{outerInit} {
-  }
+  template <typename GinInit, typename InnerInit, typename OuterInit, typename OuterWorldInit>
+  MCCL_DEVICE_INLINE mcclBarrierSession_internal(Coop coop, GinInit ginInit, InnerInit innerInit, OuterInit outerInit,
+                                                 OuterWorldInit outerDenseInit)
+    : coop(coop), gin{ginInit}, innerLsaBar{innerInit}, outerRailGinBar{outerInit}, outerDenseGinBar{outerDenseInit} {}
 };
 #endif
 

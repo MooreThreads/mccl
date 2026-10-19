@@ -10,7 +10,7 @@ Section: libs
 Architecture: ${pkg:Arch}
 Depends: ${misc:Depends}, ${shlibs:Depends}
 Description: Moore Threads Collective Communication Library (MCCL) Runtime
- MCCL (pronounced "Nickel") is a stand-alone library of standard collective
+ MCCL (pronounced "Miko") is a stand-alone library of standard collective
  communication routines for GPUs, implementing all-reduce, all-gather, reduce,
  broadcast, and reduce-scatter.
  It has been optimized to achieve high bandwidth on any platform using PCIe,
@@ -22,7 +22,7 @@ Section: libdevel
 Architecture: ${pkg:Arch}
 Depends: ${misc:Depends}, ${shlibs:Depends}, libmccl${mccl:Major} (= ${binary:Version})
 Description: Moore Threads Collective Communication Library (MCCL) Development Files
- MCCL (pronounced "Nickel") is a stand-alone library of standard collective
+ MCCL (pronounced "Miko") is a stand-alone library of standard collective
  communication routines for GPUs, implementing all-reduce, all-gather, reduce,
  broadcast, and reduce-scatter.
  It has been optimized to achieve high bandwidth on any platform using PCIe,

@@ -41,11 +41,46 @@ FILE *mcclDebugFile = stdout;
 static std::mutex mcclDebugMutex;
 static std::chrono::steady_clock::time_point mcclEpoch;
 static bool mcclWarnSetDebugInfo = false;
+static uint32_t mcclEventSeverityMask = 1u << MCCL_LOG_SEVERE;
+static uint64_t mcclEventDomainMask = ~0ULL;
+static bool mcclEventDomainTag = true;
 
 static __thread int tid = -1;
 __thread bool env_plugin_finalize = false;  // 用于避免 finalize 的时候调用 musa api
 
 typedef const char* (*mcclGetEnvFunc_t)(const char*);
+
+static const char* mcclErrorDomainName(mcclErrorDomain domain) {
+  static const char* names[MCCL_DOMAIN_COUNT] = {
+    "unknown", "socket", "ib_verbs", "rdma_provider", "gdr",
+    "musa_runtime", "memory", "filesystem", "thread", "topology",
+    "configuration", "mtml", "collnet"
+  };
+  return domain >= MCCL_DOMAIN_UNKNOWN && domain < MCCL_DOMAIN_COUNT ? names[domain] : "unknown";
+}
+
+static const char* mcclEventSeverityName(mcclLogEventSeverity severity) {
+  switch (severity) {
+    case MCCL_LOG_SEVERE: return "severe";
+    case MCCL_LOG_EVENT_WARN: return "warn";
+    case MCCL_LOG_FALLBACK: return "fallback";
+    default: return "unknown";
+  }
+}
+
+// Reserve one byte for the newline appended by mcclDebugEvent. snprintf's
+// return value is the untruncated length, so only advance by bytes written.
+static void mcclEventAppendFormat(char* buffer, size_t capacity, size_t* len,
+                                  const char* fmt, ...) __attribute__((format(printf, 4, 5)));
+static void mcclEventAppendFormat(char* buffer, size_t capacity, size_t* len,
+                                  const char* fmt, ...) {
+  if (*len >= capacity) return;
+  va_list args;
+  va_start(args, fmt);
+  int written = vsnprintf(buffer + *len, capacity - *len, fmt, args);
+  va_end(args);
+  if (written > 0) *len += std::min((size_t)written, capacity - *len - 1);
+}
 
 // This function must be called with mcclDebugLock locked!
 static void mcclDebugInit() {
@@ -72,6 +107,60 @@ static void mcclDebugInit() {
   } else if (strcasecmp(mccl_debug, "TRACE") == 0) {
     tempMcclDebugLevel = MCCL_LOG_TRACE;
   }
+
+  mcclEventSeverityMask = 1u << MCCL_LOG_SEVERE;
+  if (mccl_debug != NULL) {
+    if (tempMcclDebugLevel >= MCCL_LOG_WARN) mcclEventSeverityMask |= 1u << MCCL_LOG_EVENT_WARN;
+    if (tempMcclDebugLevel >= MCCL_LOG_INFO) mcclEventSeverityMask |= 1u << MCCL_LOG_FALLBACK;
+  }
+  const char* eventSeverityEnv = getEnvFunc("MCCL_DEBUG_SEVERITY");
+  if (eventSeverityEnv != NULL) {
+    int invert = 0;
+    if (eventSeverityEnv[0] == '^') { invert = 1; eventSeverityEnv++; }
+    char* values = strdup(eventSeverityEnv);
+    if (values != NULL) {
+      mcclEventSeverityMask = invert ? ((1u << MCCL_LOG_EVENT_SEVERITY_COUNT) - 1) : 0;
+      for (char* value = strtok(values, ","); value != NULL; value = strtok(NULL, ",")) {
+        uint32_t bit = 0;
+        if (strcasecmp(value, "SEVERE") == 0 || strcasecmp(value, "ERROR") == 0)
+          bit = 1u << MCCL_LOG_SEVERE;
+        else if (strcasecmp(value, "WARN") == 0)
+          bit = 1u << MCCL_LOG_EVENT_WARN;
+        else if (strcasecmp(value, "FALLBACK") == 0 || strcasecmp(value, "DEGRADED") == 0)
+          bit = 1u << MCCL_LOG_FALLBACK;
+        else if (strcasecmp(value, "ALL") == 0)
+          bit = (1u << MCCL_LOG_EVENT_SEVERITY_COUNT) - 1;
+        if (invert) mcclEventSeverityMask &= ~bit; else mcclEventSeverityMask |= bit;
+      }
+      free(values);
+    }
+  }
+
+  mcclEventDomainMask = (MCCL_DOMAIN_COUNT >= 64) ? ~0ULL : ((1ULL << MCCL_DOMAIN_COUNT) - 1);
+  const char* eventDomainEnv = getEnvFunc("MCCL_DEBUG_DOMAIN");
+  if (eventDomainEnv != NULL) {
+    int invert = 0;
+    if (eventDomainEnv[0] == '^') { invert = 1; eventDomainEnv++; }
+    char* values = strdup(eventDomainEnv);
+    if (values != NULL) {
+      mcclEventDomainMask = invert ? ((MCCL_DOMAIN_COUNT >= 64) ? ~0ULL : ((1ULL << MCCL_DOMAIN_COUNT) - 1)) : 0;
+      for (char* value = strtok(values, ","); value != NULL; value = strtok(NULL, ",")) {
+        uint64_t bit = 0;
+        for (int d = 0; d < MCCL_DOMAIN_COUNT; d++) {
+          if (strcasecmp(value, mcclErrorDomainName((mcclErrorDomain)d)) == 0) {
+            bit = 1ULL << d;
+            break;
+          }
+        }
+        if (strcasecmp(value, "ALL") == 0)
+          bit = (MCCL_DOMAIN_COUNT >= 64) ? ~0ULL : ((1ULL << MCCL_DOMAIN_COUNT) - 1);
+        if (invert) mcclEventDomainMask &= ~bit; else mcclEventDomainMask |= bit;
+      }
+      free(values);
+    }
+  }
+  const char* eventDomainTagEnv = getEnvFunc("MCCL_DEBUG_DOMAIN_TAG");
+  mcclEventDomainTag = eventDomainTagEnv == NULL || strcmp(eventDomainTagEnv, "0") != 0;
 
   /* Parse the MCCL_DEBUG_SUBSYS env var
    * This can be a comma separated list such as INIT,COLL
@@ -229,7 +318,7 @@ static void mcclDebugInit() {
    * MCCL_DEBUG level is > VERSION
    */
   const char* mcclDebugFileEnv = getEnvFunc("MCCL_DEBUG_FILE");
-  if (tempMcclDebugLevel > MCCL_LOG_VERSION && mcclDebugFileEnv != NULL) {
+  if (mcclDebugFileEnv != NULL) {
     int c = 0;
     char debugFn[PATH_MAX+1] = "";
     char *dfn = debugFn;
@@ -392,6 +481,63 @@ void mcclDebugLog(mcclDebugLogLevel level, unsigned long flags, const char *file
   fwrite(buffer, 1, len, mcclDebugFile);
 }
 
+void mcclDebugEvent(mcclLogEventSeverity severity, mcclErrorDomain domain,
+                    unsigned long flags, const char *filefunc, int line,
+                    const char *fmt, ...) {
+  // Shared with mcclDebugLog: serialize event formatting and the console/file
+  // writes so MCCL threads cannot interleave fragments of separate events.
+  std::lock_guard<std::mutex> lock(mcclDebugMutex);
+  if (mcclDebugLevel < 0) mcclDebugInit();
+  // Severe events are production breadcrumbs for paths that may terminate
+  // the current operation.  They must never be hidden by a user-provided
+  // severity/domain/subsystem filter.  Warn/fallback events retain the old
+  // filtering behavior so enabling debug output does not become noisy.
+  if (severity < MCCL_LOG_SEVERE || severity >= MCCL_LOG_EVENT_SEVERITY_COUNT) {
+    return;
+  }
+  if (severity != MCCL_LOG_SEVERE) {
+    bool subsystemAllowed = (flags & mcclDebugMask) != 0;
+    if ((mcclEventSeverityMask & (1u << severity)) == 0 ||
+        domain < MCCL_DOMAIN_UNKNOWN || domain >= MCCL_DOMAIN_COUNT ||
+        (mcclEventDomainMask & (1ULL << domain)) == 0 ||
+        !subsystemAllowed) {
+      return;
+    }
+  } else if (domain < MCCL_DOMAIN_UNKNOWN || domain >= MCCL_DOMAIN_COUNT) {
+    // A malformed domain must not hide a severe breadcrumb.  Preserve the
+    // event and make the uncertainty visible in the rendered domain field.
+    domain = MCCL_DOMAIN_UNKNOWN;
+  }
+
+  if (tid == -1) tid = syscall(SYS_gettid);
+  char buffer[1024];
+  size_t len = 0;
+  // Pass sizeof(buffer)-1 to leave room for the final newline.
+  mcclEventAppendFormat(buffer, sizeof(buffer) - 1, &len, "[MCCL][%s]",
+                        mcclEventSeverityName(severity));
+  if (mcclEventDomainTag) {
+    mcclEventAppendFormat(buffer, sizeof(buffer) - 1, &len, "[domain=%s]",
+                          mcclErrorDomainName(domain));
+  }
+  mcclEventAppendFormat(buffer, sizeof(buffer) - 1, &len, " %s:%d ", filefunc, line);
+  va_list vargs;
+  va_start(vargs, fmt);
+  if (len < sizeof(buffer) - 1) {
+    int written = vsnprintf(buffer + len, sizeof(buffer) - 1 - len, fmt, vargs);
+    if (written > 0) len += std::min((size_t)written, sizeof(buffer) - 2 - len);
+  }
+  va_end(vargs);
+  buffer[len++] = '\n';
+
+  FILE* console = severity == MCCL_LOG_SEVERE ? stderr : stdout;
+  fwrite(buffer, 1, len, console);
+  fflush(console);
+  if (mcclDebugFile != stdout && mcclDebugFile != stderr) {
+    fwrite(buffer, 1, len, mcclDebugFile);
+    fflush(mcclDebugFile);
+  }
+}
+
 // Non-deprecated version for internal use.
 extern "C"
 __attribute__ ((visibility("default")))
@@ -404,8 +550,11 @@ void mcclResetDebugInitInternal() {
 }
 
 // In place of: MCCL_API(void, mcclResetDebugInit);
+extern "C"
 __attribute__ ((visibility("default")))
-/*__attribute__ ((alias("mcclResetDebugInit")))*/
+#if !defined(__MUSA_ARCH__)
+__attribute__ ((alias("mcclResetDebugInit")))
+#endif
 void pmcclResetDebugInit();
 extern "C"
 __attribute__ ((visibility("default")))

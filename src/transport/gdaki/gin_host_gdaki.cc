@@ -59,7 +59,7 @@
 
 MCCL_PARAM(GinGdakiNicHandler, "GIN_GDAKI_NIC_HANDLER", 0);
 MCCL_PARAM(GinGdakiQpDepth, "GIN_GDAKI_QP_DEPTH", 128);
-MCCL_PARAM(GinGdakiUseReliableDB, "GDAKI_USE_RELIABLE_DB", 0);
+MCCL_PARAM(GinGdakiUseReliableDB, "GDAKI_USE_RELIABLE_DB", 1);
 MCCL_PARAM(GinErrorQuerySec, "GIN_ERROR_QUERY_SEC", 10);
 extern int64_t mcclParamIbTimeout();
 extern int64_t mcclParamIbRetryCnt();
@@ -68,6 +68,40 @@ extern int64_t mcclParamIbSl();
 extern int64_t mcclParamIbTc();
 extern int64_t mcclParamIbPciRelaxedOrdering();
 extern int64_t mcclParamIbDataDirect();
+
+enum gdaki_reliable_db_candidate {
+  GDAKI_RELIABLE_DB_CANDIDATE_HW_NO_DBR,
+  GDAKI_RELIABLE_DB_CANDIDATE_CX7_RING_ONLY,
+  GDAKI_RELIABLE_DB_CANDIDATE_SW_NO_DBR,
+  GDAKI_RELIABLE_DB_CANDIDATE_DBR,
+};
+
+static const char *gdakiReliableDbCandidateName(enum gdaki_reliable_db_candidate candidate) {
+  switch (candidate) {
+    case GDAKI_RELIABLE_DB_CANDIDATE_HW_NO_DBR:
+      return "gdaki_no_dbr_hw";
+    case GDAKI_RELIABLE_DB_CANDIDATE_CX7_RING_ONLY:
+      return "gdaki_ring_only_cx7";
+    case GDAKI_RELIABLE_DB_CANDIDATE_SW_NO_DBR:
+      return "gdaki_no_dbr_sw";
+    default:
+      return "gdaki_dbr";
+  }
+}
+
+static void gdakiConfigureReliableDbCandidate(
+    enum gdaki_reliable_db_candidate candidate,
+    struct doca_gpu_verbs_qp_init_attr_hl *qp_init_attr) {
+  qp_init_attr->send_dbr_mode_ext =
+    candidate == GDAKI_RELIABLE_DB_CANDIDATE_HW_NO_DBR
+      ? DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_HW
+    : candidate == GDAKI_RELIABLE_DB_CANDIDATE_SW_NO_DBR
+      ? DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_SW_EMULATED
+      : DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_VALID_DBR;
+  qp_init_attr->ring_only_submission =
+    candidate == GDAKI_RELIABLE_DB_CANDIDATE_CX7_RING_ONLY;
+  qp_init_attr->force_no_dbr_ext = false;
+}
 extern int64_t mcclParamDmaBufEnable();
 
 static const int MCCL_IB_SL_DEFAULT = 0;
@@ -325,6 +359,9 @@ struct gdaki_exch_info {
 };
 
 struct gdaki_context {
+  int nContexts;
+  int nSignalsPerContext;
+  int nCountersPerContext;
   int musa_id;
   struct doca_gpu *gdev;
   struct ibv_device *ib_dev;
@@ -353,6 +390,7 @@ struct gdaki_context {
     MUmemGenericAllocationHandle mhandle;
   } sink_buffer;
   struct timespec last_error_query_time;
+  bool ring_only_submission;
 
   struct mcclGinIbCollComm *collComm;
   mcclNetDeviceHandle_v11_t *devHandle;
@@ -364,8 +402,14 @@ mcclResult_t mcclGinGdakiResetSignalsCounters(void *ginCtx, uint32_t signal0, in
     return mcclInvalidArgument;
 
   struct gdaki_context *ctx = (struct gdaki_context *)ginCtx;
-  MCCLCHECK(ctx->signals_table->reset_elements(signal0, nSignals));
-  MCCLCHECK(ctx->counters_table->reset_elements(counter0, nCounters));
+  for (int contextId = 0; contextId < ctx->nContexts; contextId++) {
+    MCCLCHECK(ctx->signals_table->reset_elements(
+        (size_t)contextId * ctx->nSignalsPerContext + signal0,
+        nSignals));
+    MCCLCHECK(ctx->counters_table->reset_elements(
+        (size_t)contextId * ctx->nCountersPerContext + counter0,
+        nCounters));
+  }
   return mcclSuccess;
 }
 
@@ -385,7 +429,9 @@ static mcclResult_t gdakiFindDevice(char *ibDevName, struct ibv_device **outIbDe
   MCCLCHECK(wrap_ibv_get_device_list(&devList, &numOfDevice));
 
   if (numOfDevice <= 0) {
-    WARN("No network devices that support GDAKI found");
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_IB_VERBS,
+                     "IB device discovery found no devices for GDAKI requested_device=%s count=%d",
+                     ibDevName, numOfDevice);
     status = mcclSystemError;
     goto fail;
   }
@@ -533,7 +579,7 @@ destroy_verbs_qp_attr:
 }
 
 mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounters,
-                                       int queueDepth, int trafficClass,
+                                       int nContexts, int queueDepth, int trafficClass,
                                        void **outGinCtx, mcclNetDeviceHandle_v11_t **outDevHandle) {
   int status = mcclSuccess;
   doca_error_t docaStatus;
@@ -544,7 +590,8 @@ mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounte
 
   const int rank = cComm->rank;
   const int nranks = cComm->nranks;
-  const int ncontexts = 1;
+  if (nContexts <= 0) return mcclInvalidArgument;
+  const int ncontexts = nContexts;
   const int nqps_per_rank = ncontexts;
   const int nqps_for_comm = nqps_per_rank * nranks;  // Number of QPs for communication
   const int ncompanion_qps = nqps_for_comm * 2;      // Number of companion QPs for communication
@@ -570,7 +617,10 @@ mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounte
   constexpr uint32_t kTestedCx7VendorPartId = 0x1021;
   uint32_t hca_vendor_part_id = 0;
   uint8_t hca_no_dbr_capability = 0;
-  int reliable_db_mode = 0;
+  int reliable_db_mode = 1;
+  enum gdaki_reliable_db_candidate reliable_db_candidates[4];
+  int reliable_db_candidate_count = 0;
+  int selected_reliable_db_candidate = -1;
 
   uint64_t *sink_buffer = nullptr;
   struct ibv_mr *sink_buffer_mr = nullptr;
@@ -582,9 +632,9 @@ mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounte
     new GdakiHostGPUMemHandle<struct mcclGinGdakiGPUContext>(ncontexts);
 
   GdakiGlobalGPUBufferTable<uint64_t> *counters_table =
-    new GdakiGlobalGPUBufferTable<uint64_t>(num_counters, nranks);
+    new GdakiGlobalGPUBufferTable<uint64_t>(num_counters * ncontexts, nranks);
   GdakiGlobalGPUBufferTable<uint64_t> *signals_table =
-    new GdakiGlobalGPUBufferTable<uint64_t>(num_signals, nranks);
+    new GdakiGlobalGPUBufferTable<uint64_t>(num_signals * ncontexts, nranks);
 
   const int ib_sl = (mcclParamIbSl() != -1) ? mcclParamIbSl() :
                     (trafficClass != MCCL_NET_TRAFFIC_CLASS_UNDEF) ? trafficClass : MCCL_IB_SL_DEFAULT;
@@ -597,6 +647,9 @@ mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounte
   const size_t host_page_size = sysconf(_SC_PAGESIZE);
   gdaki_ctx = (struct gdaki_context *)calloc(1, sizeof(*gdaki_ctx));
   EQCHECKGOTO(gdaki_ctx, nullptr, status, out);
+  gdaki_ctx->nContexts = ncontexts;
+  gdaki_ctx->nSignalsPerContext = num_signals;
+  gdaki_ctx->nCountersPerContext = num_counters;
 
   devHandle = (mcclNetDeviceHandle_v11_t *)calloc(1, sizeof(*devHandle));
   EQCHECKGOTO(devHandle, nullptr, status, out);
@@ -649,7 +702,7 @@ mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounte
   MCCLCHECKGOTO(cComm->getGidIndex(gdaki_ctx->ib_ctx, gdaki_ctx->port_num, &gdaki_ctx->port_attr, &ib_gid_index), status, out);
   gdaki_ctx->gid_index = ib_gid_index;
 
-  MCCLCHECKGOTO(wrap_ibv_query_gid(gdaki_ctx->ib_ctx, 1, ib_gid_index, &gdaki_ctx->rgid), status,
+  MCCLCHECKGOTO(wrap_ibv_query_gid(gdaki_ctx->ib_ctx, gdaki_ctx->port_num, ib_gid_index, &gdaki_ctx->rgid), status,
                 out);
 
   MCCLCHECKGOTO(gdakiCreateVerbsAh(gdaki_ctx, ib_sl, ib_tc, ib_gid_index), status, out);
@@ -692,49 +745,110 @@ mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounte
     goto out;
   }
 
-  qp_init_attr.send_dbr_mode_ext =
-    reliable_db_mode == 1 ? DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_HW
-                          : DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_VALID_DBR;
-  qp_init_attr.ring_only_submission = reliable_db_mode == 2;
-  qp_init_attr.force_no_dbr_ext = false;
+  if (reliable_db_mode == 0) {
+    reliable_db_candidates[reliable_db_candidate_count++] = GDAKI_RELIABLE_DB_CANDIDATE_DBR;
+  } else if (reliable_db_mode == 2) {
+    reliable_db_candidates[reliable_db_candidate_count++] =
+      GDAKI_RELIABLE_DB_CANDIDATE_CX7_RING_ONLY;
+  } else {
+    if (hca_no_dbr_capability) {
+      reliable_db_candidates[reliable_db_candidate_count++] =
+        GDAKI_RELIABLE_DB_CANDIDATE_HW_NO_DBR;
+    }
+    if (hca_vendor_part_id == kTestedCx7VendorPartId) {
+      reliable_db_candidates[reliable_db_candidate_count++] =
+        GDAKI_RELIABLE_DB_CANDIDATE_CX7_RING_ONLY;
+    }
+    reliable_db_candidates[reliable_db_candidate_count++] =
+      GDAKI_RELIABLE_DB_CANDIDATE_SW_NO_DBR;
+    reliable_db_candidates[reliable_db_candidate_count++] = GDAKI_RELIABLE_DB_CANDIDATE_DBR;
+  }
 
-  for (int qp_idx = 0; qp_idx < nqps_for_comm; qp_idx++) {
-retry_create_qp_group_hl:
-    docaStatus =
-      doca_gpu_verbs_create_qp_group_hl(&qp_init_attr, &gdaki_ctx->gqp_groups[qp_idx]);
-    if (docaStatus != DOCA_SUCCESS) {
-      if (qp_init_attr.send_dbr_mode_ext == DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_HW) {
-        qp_init_attr.send_dbr_mode_ext =
-          DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_SW_EMULATED;
-        qp_init_attr.force_no_dbr_ext = false;
-        goto retry_create_qp_group_hl;
+  for (int candidate_idx = 0; candidate_idx < reliable_db_candidate_count; candidate_idx++) {
+    const enum gdaki_reliable_db_candidate candidate = reliable_db_candidates[candidate_idx];
+    bool candidate_ok = true;
+    gdakiConfigureReliableDbCandidate(candidate, &qp_init_attr);
+    INFO(MCCL_NET,
+         "[%d] GIN GDAKI: trying path=%s mode=%d hca.vendor_part_id=0x%x "
+         "capability.send_dbr_mode_no_dbr_ext=%u",
+         rank, gdakiReliableDbCandidateName(candidate), reliable_db_mode, hca_vendor_part_id,
+         hca_no_dbr_capability);
+
+    for (int qp_idx = 0; qp_idx < nqps_for_comm; qp_idx++) {
+      docaStatus =
+        doca_gpu_verbs_create_qp_group_hl(&qp_init_attr, &gdaki_ctx->gqp_groups[qp_idx]);
+      if (docaStatus == DOCA_SUCCESS) {
+        gdaki_ctx->gqps[qp_idx] = &gdaki_ctx->gqp_groups[qp_idx]->qp_main;
+        gdaki_ctx->companion_gqps[qp_idx] = &gdaki_ctx->gqp_groups[qp_idx]->qp_companion;
+
+        const enum doca_verbs_qp_send_dbr_mode main_qpc_dbr_mode =
+          doca_verbs_qp_get_send_dbr_mode(gdaki_ctx->gqps[qp_idx]->qp);
+        const enum doca_verbs_qp_send_dbr_mode companion_qpc_dbr_mode =
+          doca_verbs_qp_get_send_dbr_mode(gdaki_ctx->companion_gqps[qp_idx]->qp);
+        const bool qpc_mode_matches =
+          candidate == GDAKI_RELIABLE_DB_CANDIDATE_HW_NO_DBR
+            ? main_qpc_dbr_mode == DOCA_VERBS_QP_SEND_DBR_MODE_NO_DBR_EXT &&
+                companion_qpc_dbr_mode == DOCA_VERBS_QP_SEND_DBR_MODE_NO_DBR_EXT
+            : main_qpc_dbr_mode == DOCA_VERBS_QP_SEND_DBR_MODE_DBR_VALID &&
+                companion_qpc_dbr_mode == DOCA_VERBS_QP_SEND_DBR_MODE_DBR_VALID;
+        if (!qpc_mode_matches) {
+          WARN("[%d] GIN GDAKI: path=%s query-back mismatch at qp_idx=%d "
+               "main.send_dbr_mode=%u companion.send_dbr_mode=%u",
+               rank, gdakiReliableDbCandidateName(candidate), qp_idx,
+               static_cast<unsigned int>(main_qpc_dbr_mode),
+               static_cast<unsigned int>(companion_qpc_dbr_mode));
+          candidate_ok = false;
+        }
+      } else {
+        WARN("[%d] GIN GDAKI: path=%s QP group creation failed at qp_idx=%d: %d",
+             rank, gdakiReliableDbCandidateName(candidate), qp_idx, docaStatus);
+        candidate_ok = false;
       }
-      WARN("DOCA Error %d while creating reliable-doorbell QP group", docaStatus);
-      status = mcclSystemError;
-      goto out;
+
+      if (!candidate_ok) {
+        for (int created_idx = 0; created_idx <= qp_idx; created_idx++) {
+          if (gdaki_ctx->gqp_groups[created_idx]) {
+            doca_gpu_verbs_destroy_qp_group_hl(gdaki_ctx->gqp_groups[created_idx]);
+            gdaki_ctx->gqp_groups[created_idx] = nullptr;
+          }
+          gdaki_ctx->gqps[created_idx] = nullptr;
+          gdaki_ctx->companion_gqps[created_idx] = nullptr;
+        }
+        break;
+      }
     }
 
-    active_send_dbr_mode = qp_init_attr.send_dbr_mode_ext;
-    active_ring_only_submission = qp_init_attr.ring_only_submission;
+    if (candidate_ok) {
+      selected_reliable_db_candidate = candidate_idx;
+      active_send_dbr_mode = qp_init_attr.send_dbr_mode_ext;
+      active_ring_only_submission = qp_init_attr.ring_only_submission;
+      gdaki_ctx->ring_only_submission = active_ring_only_submission;
+      gdaki_path = gdakiReliableDbCandidateName(candidate);
+      break;
+    }
 
-    gdaki_ctx->gqps[qp_idx] = &gdaki_ctx->gqp_groups[qp_idx]->qp_main;
-    gdaki_ctx->companion_gqps[qp_idx] = &gdaki_ctx->gqp_groups[qp_idx]->qp_companion;
+    if (candidate_idx + 1 < reliable_db_candidate_count) {
+      INFO(MCCL_NET, "[%d] GIN GDAKI: falling back from path=%s to path=%s", rank,
+           gdakiReliableDbCandidateName(candidate),
+           gdakiReliableDbCandidateName(reliable_db_candidates[candidate_idx + 1]));
+    }
+  }
 
-    const char *reliable_db =
-      active_send_dbr_mode == DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_HW
-        ? "hw_no_dbr"
-      : active_send_dbr_mode == DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_SW_EMULATED
-        ? "sw_emulated"
-        : "disabled";
+  if (selected_reliable_db_candidate < 0) {
+    WARN("[%d] GIN GDAKI: no reliable-doorbell candidate could create all QP groups", rank);
+    status = mcclSystemError;
+    goto out;
+  }
+
+  for (int qp_idx = 0; qp_idx < nqps_for_comm; qp_idx++) {
     const unsigned int main_qpc_dbr_mode = static_cast<unsigned int>(
       doca_verbs_qp_get_send_dbr_mode(gdaki_ctx->gqps[qp_idx]->qp));
     const unsigned int companion_qpc_dbr_mode = static_cast<unsigned int>(
       doca_verbs_qp_get_send_dbr_mode(gdaki_ctx->companion_gqps[qp_idx]->qp));
-    INFO(MCCL_NET, "[%d] Created a QP group: qp_idx=%d, main_qpn=%#x, companion_qpn=%#x ib_sl=%d, ib_tc=%d qp_sq_size=%d reliable_db=%s qpc.main.send_dbr_mode=%u qpc.companion.send_dbr_mode=%u submission_policy=%s",
-         rank,
-         qp_idx, doca_verbs_qp_get_qpn(gdaki_ctx->gqps[qp_idx]->qp),
+    INFO(MCCL_NET, "[%d] Created a QP group: qp_idx=%d, main_qpn=%#x, companion_qpn=%#x ib_sl=%d, ib_tc=%d qp_sq_size=%d path=%s qpc.main.send_dbr_mode=%u qpc.companion.send_dbr_mode=%u submission_policy=%s",
+         rank, qp_idx, doca_verbs_qp_get_qpn(gdaki_ctx->gqps[qp_idx]->qp),
          doca_verbs_qp_get_qpn(gdaki_ctx->companion_gqps[qp_idx]->qp), ib_sl, ib_tc,
-         gdaki_ctx->qp_sq_size, reliable_db, main_qpc_dbr_mode, companion_qpc_dbr_mode,
+         gdaki_ctx->qp_sq_size, gdaki_path, main_qpc_dbr_mode, companion_qpc_dbr_mode,
          active_ring_only_submission ? "ring_only" : "dbr_mode");
   }
 
@@ -787,7 +901,7 @@ retry_create_qp_group_hl:
   for (int qp_idx = 0; qp_idx < nqps_per_rank; qp_idx++) {
     int peer_qp_idx = nqps_for_comm + qp_idx;
     struct gdaki_exch_info exch_info;
-    gdakiFillExchInfo(&exch_info, gdaki_ctx, gdaki_ctx->gqps[qp_idx * nqps_per_rank + rank]);
+    gdakiFillExchInfo(&exch_info, gdaki_ctx, gdaki_ctx->gqps[qp_idx * nranks + rank]);
     MCCLCHECKGOTO(gdakiConnectQp(gdaki_ctx, gdaki_ctx->gqps[peer_qp_idx], &exch_info), status, out);
     INFO(MCCL_NET, "[%d] Connected self-loop peer QP: qp_idx=%d, qpn=%#x, main_qpn=%#x", rank,
          peer_qp_idx, doca_verbs_qp_get_qpn(gdaki_ctx->gqps[peer_qp_idx]->qp), exch_info.qpn);
@@ -875,10 +989,16 @@ retry_create_qp_group_hl:
 
     if (emulate_no_dbr) {
       for (int qp_idx = 0; qp_idx < nranks; qp_idx++) {
-        gdaki_ctx->gqps[(ctx_idx * nranks) + qp_idx]->qp_gverbs->cpu_db =
-          &gdqp_host[qp_idx].sq_wqe_pi;
-        gdaki_ctx->companion_gqps[(ctx_idx * nranks) + qp_idx]->qp_gverbs->cpu_db =
-          &companion_gdqp_host[qp_idx].sq_wqe_pi;
+        struct doca_gpu_verbs_qp* qp_gverbs =
+          gdaki_ctx->gqps[(ctx_idx * nranks) + qp_idx]->qp_gverbs;
+        if (qp_gverbs->qp_cpu->nic_handler != DOCA_GPUNETIO_VERBS_NIC_HANDLER_CPU_PROXY) {
+          qp_gverbs->cpu_db = &gdqp_host[qp_idx].sq_wqe_pi;
+        }
+
+        qp_gverbs = gdaki_ctx->companion_gqps[(ctx_idx * nranks) + qp_idx]->qp_gverbs;
+        if (qp_gverbs->qp_cpu->nic_handler != DOCA_GPUNETIO_VERBS_NIC_HANDLER_CPU_PROXY) {
+          qp_gverbs->cpu_db = &companion_gdqp_host[qp_idx].sq_wqe_pi;
+        }
       }
     }
 
@@ -934,6 +1054,7 @@ retry_create_qp_group_hl:
   gdaki_ctx->sink_buffer.addr = sink_buffer;
   gdaki_ctx->sink_buffer.mr = sink_buffer_mr;
   gdaki_ctx->sink_buffer.mhandle = sink_buffer_mhandle;
+  gdaki_ctx->ring_only_submission = active_ring_only_submission;
   gdaki_ctx->collComm = cComm;
   gdaki_ctx->devHandle = devHandle;
 
@@ -1020,7 +1141,7 @@ mcclResult_t mcclGinGdakiDestroyContext(void *ginCtx) {
   struct gdaki_context *gdaki_ctx = (struct gdaki_context *)ginCtx;
   struct mcclGinIbCollComm *cComm = gdaki_ctx->collComm;
   const int nranks = cComm->nranks;
-  const int ncontexts = 1;
+  const int ncontexts = gdaki_ctx->nContexts;
   const int nqps_per_rank = ncontexts;
   const int nqps_for_comm = nqps_per_rank * nranks;  // Number of QPs for communication
   const int ncompanion_qps = nqps_for_comm * 2;      // Number of companion QPs for communication
@@ -1155,7 +1276,7 @@ mcclResult_t mcclGinGdakiDeregMrSym(void *collComm, void *mhandle) {
 mcclResult_t mcclGinGdakiProgress(void *collComm) {
   struct mcclGinIbCollComm *cComm = (struct mcclGinIbCollComm *)collComm;
   struct gdaki_context *gdakiCtx = (struct gdaki_context *)cComm->ginCtx;
-  const int ncontexts = 1;
+  const int ncontexts = gdakiCtx->nContexts;
   const int nranks = gdakiCtx->collComm->nranks;
   const int nqpsPerRank = ncontexts;
   const int nqpsForComm = nqpsPerRank * nranks;  // Number of QPs for communication
@@ -1175,10 +1296,16 @@ mcclResult_t mcclGinGdakiProgress(void *collComm) {
   return mcclSuccess;
 }
 
+mcclResult_t mcclGinGdakiGetSubmissionMode(void *ginCtx, bool *ringOnlySubmission) {
+  if (ginCtx == nullptr || ringOnlySubmission == nullptr) return mcclInvalidArgument;
+  *ringOnlySubmission = ((struct gdaki_context *)ginCtx)->ring_only_submission;
+  return mcclSuccess;
+}
+
 mcclResult_t mcclGinGdakiQueryLastError(void *ginCtx, bool *hasError) {
   struct gdaki_context *gdakiCtx = (struct gdaki_context *)ginCtx;
   bool hasError_ = false;
-  const int ncontexts = 1;
+  const int ncontexts = gdakiCtx->nContexts;
   const int nranks = gdakiCtx->collComm->nranks;
   const int nqpsPerRank = ncontexts;
   const int nqpsForComm = nqpsPerRank * nranks;  // Number of QPs for communication

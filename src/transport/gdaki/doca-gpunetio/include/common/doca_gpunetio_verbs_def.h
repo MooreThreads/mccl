@@ -230,6 +230,16 @@ enum doca_gpu_dev_verbs_exec_scope {
 };
 
 /**
+ * @enum doca_gpu_dev_verbs_submission_mode
+ * @brief Compile-time selection of the WQE submission path.
+ */
+enum doca_gpu_dev_verbs_submission_mode {
+    DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_AUTO = 0,      ///< Select from the runtime QP fields
+    DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_DEFAULT = 1,   ///< Regular ready-then-submit path
+    DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_RING_ONLY = 2, ///< Ticket-ordered ring-only path
+};
+
+/**
  * @enum doca_gpu_dev_verbs_sync_scope
  * @brief Synchronization scope.
  */

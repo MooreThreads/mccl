@@ -17,6 +17,7 @@
 #include "reduce_kernel.h" // for reduction funcs
 #include "common_kernel.h"
 #include "common.h"
+#include "mccl_device/utility.h"
 
 #define MCCL_SPINS_BEFORE_CHECK_ABORT 10000
 

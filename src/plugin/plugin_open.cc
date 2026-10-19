@@ -21,14 +21,14 @@
 
 #define MAX_STR_LEN 255
 
-#define NUM_LIBS 4
+#define NUM_LIBS 5
 static char* libNames[NUM_LIBS];
 char* mcclPluginLibPaths[NUM_LIBS];
 static void *libHandles[NUM_LIBS];
-static const char *pluginNames[NUM_LIBS] = { "NET", "TUNER", "PROFILER", "ENV" };
-static const char *pluginPrefix[NUM_LIBS] = { "libmccl-net", "libmccl-tuner", "libmccl-profiler", "libmccl-env" };
-static const char *pluginFallback[NUM_LIBS] = { "", "", "", "" };
-static unsigned long subsys[NUM_LIBS] = { MCCL_INIT|MCCL_NET, MCCL_INIT|MCCL_TUNING, MCCL_INIT, MCCL_INIT|MCCL_ENV };
+static const char *pluginNames[NUM_LIBS] = { "NET", "TUNER", "PROFILER", "ENV", "RMA" };
+static const char *pluginPrefix[NUM_LIBS] = { "libmccl-net", "libmccl-tuner", "libmccl-profiler", "libmccl-env", "libmccl-rma" };
+static const char *pluginFallback[NUM_LIBS] = { "", "", "", "", "" };
+static unsigned long subsys[NUM_LIBS] = { MCCL_INIT|MCCL_NET, MCCL_INIT|MCCL_TUNING, MCCL_INIT, MCCL_INIT|MCCL_ENV, MCCL_INIT|MCCL_NET };
 
 static void* tryOpenLib(char* name, int* err, char* errStr) {
   *err = 0;
@@ -128,6 +128,10 @@ void* mcclOpenTunerPluginLib(const char* name) {
 
 void* mcclOpenProfilerPluginLib(const char* name) {
   return openPluginLib(mcclPluginTypeProfiler, name);
+}
+
+void* mcclOpenRmaPluginLib(const char* name) {
+  return openPluginLib(mcclPluginTypeRma, name);
 }
 
 void* mcclOpenEnvPluginLib(const char* name) {

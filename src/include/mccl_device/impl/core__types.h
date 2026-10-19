@@ -15,10 +15,6 @@
 #include "../core.h"
 #include "mccl_device/gin/gin_device_host_common.h"
 
-#ifndef MCCL_GIN_MAX_CONNECTIONS
-#define MCCL_GIN_MAX_CONNECTIONS MCCL_GIN_MAX_CONTEXTS
-#endif
-
 struct mcclSegmentWindow {
   mcclGinWindow_t ginWins[MCCL_GIN_MAX_CONNECTIONS];
   size_t segmentSize;
@@ -37,19 +33,16 @@ struct mcclWindow_vidmem {
   mcclGinWindow_t ginWins[MCCL_GIN_MAX_CONNECTIONS];
   struct mcclSegmentWindow* ginMultiSegmentWins;
   int numSegments;
+  int winFlags;
+  char* localBase; // original local VA; not an LSA mapping (GIN_ONLY included)
 };
 
-// Inlined resource-window. This is the subset of mcclWindow_vidmem needed for
-// resource-buffer addressing. Keep the layout size-compatible with
-// mcclWindow_vidmem while runtime migration is completed.
-struct mcclResourceWindow_vidmem {
-  char reserved1[8];
+// Resource-buffer addressing subset, matching NCCL 2.32.3.
+typedef struct mcclResourceWindow_vidmem {
   char* lsaFlatBase;
-  char reserved2[8];
   uint32_t stride4G;
   uint32_t mcOffset4K;
-  char reserved3[40];
-};
+} mcclResourceWindow_vidmem_t;
 
 #ifndef MCCL_MULTIMEM_HANDLE_DEFINED
 #define MCCL_MULTIMEM_HANDLE_DEFINED 1

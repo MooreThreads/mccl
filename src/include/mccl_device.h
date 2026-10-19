@@ -10,6 +10,8 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
+#include "mccl_device/host.h"
+
 #ifndef MCCL_HOSTLIB_ONLY
 #include "mccl_device/coop.h"
 #include "mccl_device/impl/barrier__funcs.h"

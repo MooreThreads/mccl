@@ -16,8 +16,10 @@ VERBOSE ?= 0
 KEEP ?= 0
 DEBUG ?= 0
 ASAN ?= 0
+SAFETY ?= 1
 UBSAN ?= 0
 TRACE ?= 1
+USDT ?= 1
 WERROR ?= 0
 PROFAPI ?= 0
 MTTX ?= 1
@@ -84,6 +86,7 @@ else
 endif
 
 CXXBINFLAGS := -fPIC -fvisibility=hidden -Wnull-character -Wno-undefined-inline -Wall -Wno-unused-function -Wno-sign-compare $(CXXSTD) -Wvla
+CXXBINFLAGS += -DMUSA_MAJOR=$(MUSA_MAJOR) -DMUSA_MINOR=$(MUSA_MINOR)
 MCCL_MUSA_HAS_GRAPH_EDGE_DATA ?= 0
 ifeq ($(MCCL_MUSA_HAS_GRAPH_EDGE_DATA),1)
 MCCL_MUSART_SO := $(firstword $(wildcard $(MUSA_LIB)/libmusart.so $(MUSA_LIB)/libmusart.so.*))
@@ -117,6 +120,15 @@ MTMUFLAGS  := -mtgpu -fPIC -pthread $(MCC_GENCODE)  -DMARCH_TYPE=$(MARCH_TYPE) $
 MTLDFLAGS  := -L${MUSA_LIB} -lmusart -lrt
 
 MTMUFLAGS_SYM :=
+
+#safety_make
+ifneq ($(SAFETY),0)
+CXXFLAGS    += -fstack-protector-strong -D_FORTIFY_SOURCE=2
+CXXBINFLAGS += -fstack-protector-strong -D_FORTIFY_SOURCE=2
+LDFLAGS     += -Wl,-z,relro -Wl,-z,now -Wl,-s
+MTMUFLAGS   += -fstack-protector-strong -D_FORTIFY_SOURCE=3
+MTLDFLAGS   += -Wl,-z,relro -Wl,-z,now -Wl,-s -fPIC -pie
+endif
 
 ########## GCOV ##########
 GCOV ?= 0 # disable by default.
@@ -160,6 +172,11 @@ ifneq ($(TRACE), 0)
 CXXFLAGS  += -DENABLE_TRACE
 endif
 
+ifneq ($(USDT), 0)
+CXXFLAGS  += -DENABLE_USDT
+CXXBINFLAGS += -DENABLE_USDT
+endif
+
 ifeq ($(MTTX), 0)
 CXXFLAGS  += -DMTTX_DISABLE
 endif
@@ -174,6 +191,7 @@ endif
 
 ifneq ($(PROFAPI), 0)
 CXXFLAGS += -DPROFAPI
+CXXBINFLAGS += -DPROFAPI
 endif
 
 ifneq ($(RDMA_CORE), 0)

@@ -81,9 +81,9 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>:
   inline __device__ void postSend() {
     if (sendConnTailPtr) {
 #if __MUSA_ARCH__ >= 610
-      __threadfence_system();
+      mccl::utility::fenceReleaseSystem();
 #else
-      __threadfence();
+      mccl::utility::fenceReleaseGpu();
 #endif
       *sendConnTailPtr = sendConnTail += 1;
     }

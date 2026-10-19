@@ -1,0 +1,12 @@
+# Internal-only paths: must never exist in the public tree.
+# Keep in sync with gitattributes.template.
+.mthreads-ci.yml
+.sast.yml
+AGENT.md
+.ci
+unittest
+tests
+docs
+bindings/ir
+gen-cov.sh
+run-unittest.sh

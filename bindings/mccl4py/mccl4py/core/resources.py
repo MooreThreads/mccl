@@ -126,7 +126,7 @@ class RegisteredBufferHandle(CommResource):
         is_valid (bool): Whether the registration is still valid.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommregister
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommregister
     """
 
     def __init__(self, comm_ptr: int, buffer_ptr: int, size: int):
@@ -152,7 +152,7 @@ class RegisteredBufferHandle(CommResource):
         Registers buffer with MCCL for zero-copy communication.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommregister
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommregister
         """
         self._handle = _mccl_bindings.comm_register(self._comm_ptr, self._buffer_ptr, self._size)
 
@@ -161,7 +161,7 @@ class RegisteredBufferHandle(CommResource):
         Deregisters buffer from MCCL.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommderegister
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommderegister
         """
         if self._handle is not None:
             _mccl_bindings.comm_deregister(self._comm_ptr, self._handle)
@@ -217,7 +217,7 @@ class RegisteredWindowHandle(CommResource):
         This is a collective operation. All ranks must call register_window() with equal buffer sizes.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommwindowregister
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommwindowregister
     """
 
     def __init__(self, comm_ptr: int, buffer_ptr: int, size: int, flags: WindowFlag | None = None):
@@ -248,7 +248,7 @@ class RegisteredWindowHandle(CommResource):
             This is a collective operation called during initialization.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommwindowregister
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommwindowregister
         """
         self._handle = _mccl_bindings.comm_window_register(
             self._comm_ptr, self._buffer_ptr, self._size, self._flags.value
@@ -263,7 +263,7 @@ class RegisteredWindowHandle(CommResource):
             accessed by any MCCL operation.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommwindowderegister
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommwindowderegister
         """
         if self._handle is not None:
             _mccl_bindings.comm_window_deregister(self._comm_ptr, self._handle)
@@ -389,7 +389,7 @@ class CustomRedOp(CommResource):
         op (int): Operator handle for use in reduction operations.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/ops.html#mcclredopcreatepremulsum
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/ops.zh-CN#mcclredopcreatepremulsum
     """
 
     def __init__(
@@ -424,7 +424,7 @@ class CustomRedOp(CommResource):
         Creates the custom reduction operator in MCCL.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/ops.html#mcclredopcreatepremulsum
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/ops.zh-CN#mcclredopcreatepremulsum
         """
         self._op = _mccl_bindings.red_op_create_pre_mul_sum(
             self._scalar_ptr, int(self._datatype), int(self._residence), self._comm_ptr
@@ -435,7 +435,7 @@ class CustomRedOp(CommResource):
         Destroys the custom reduction operator in MCCL.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/ops.html#mcclredopdestroy
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/ops.zh-CN#mcclredopdestroy
         """
         if self._op is not None:
             _mccl_bindings.red_op_destroy(self._op, self._comm_ptr)

@@ -141,7 +141,7 @@ User buffer registration provides several performance advantages:
 
 **Important**: Buffers must be allocated with `mcclMemAlloc` or a compatible
 allocator for registration to work. See The [General Buffer Registration
-](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/usage/bufferreg.html#general-buffer-registration)
+](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/usage/bufferreg.zh-CN)
 section of the user guide.
 
 **Important**: If any rank in a communicator passes registered buffers to a MCCL
@@ -161,7 +161,7 @@ result in undefined behavior.
 
 1. **Registration Failure**: Buffers MUST be allocated with `mcclMemAlloc` or
    another qualified allocator (not `musaMalloc`) for registration. See [Buffer
-   Registration](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/usage/bufferreg.html)
+   Registration](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/usage/bufferreg.zh-CN)
    section for details.
 2. **Allocation Error**: If `mcclMemAlloc` fails, check MCCL version (requires
    2.19.x+) and available memory

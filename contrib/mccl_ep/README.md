@@ -1,5 +1,58 @@
 # MCCL EP (Expert Parallelism) API
 
+## Standalone package model
+
+MCCL EP is released as a separate package. It consumes one complete MCCL
+package root and never mixes headers or libraries from different MCCL roots.
+The selected root must contain matching `include/` and `lib/` directories.
+
+Dependency selection order when `MCCL_ROOT` is not supplied:
+
+1. `MCCL_INSTALL_PREFIX` (default `/usr/local/musa`)
+2. `MCCL_PACKAGE_ROOT` (default `../../package/mccl`)
+3. the MCCL source build directory (`../../build`)
+
+An explicitly supplied `MCCL_ROOT` always wins. Example Make build:
+
+```bash
+TOOLKIT=/path/to/musa_toolkits_5.3.0
+MCCL_ROOT=/path/to/extracted-or-installed/mccl
+
+make -C contrib/mccl_ep clean
+make -C contrib/mccl_ep package \
+  MCCL_ROOT="$MCCL_ROOT" \
+  MUSA_HOME="$TOOLKIT" \
+  MCC="$TOOLKIT/bin/mcc --musa-path=$TOOLKIT" \
+  CXX="$TOOLKIT/bin/mcc --musa-path=$TOOLKIT" \
+  -j8
+```
+
+The device compatibility layer selects `<musa/mtx>` and `musa::mtx` when
+available, falling back to `<musa/ptx>` and `musa::ptx` for older toolkits.
+Both use the internal `mccl_ep::mtx` interface, including the EP compatibility
+wrappers. Use the compiler and headers from the same toolkit: the MUSA version
+number alone does not distinguish the PTX- and MTX-named header layouts.
+
+The archive is generated under `build/pkg/mccl_ep/`. Install it with:
+
+```bash
+tar -xJf mccl-ep-0.1.0.tar.xz
+./mccl-ep-0.1.0/install.sh --install --prefix /usr/local/musa
+```
+
+Standalone CMake build (the MUSA CMake module requires Ninja):
+
+```bash
+cmake -G Ninja -S contrib/mccl_ep -B build-mccl-ep \
+  -DMCCL_EP_MUSA_ROOT="$TOOLKIT" \
+  -DMCCL_ROOT="$MCCL_ROOT" \
+  -DMCCL_EP_GPU_ARCH=mp_31 \
+  -DCMAKE_INSTALL_PREFIX=/path/to/mccl-ep-install
+cmake --build build-mccl-ep -j8
+cmake --install build-mccl-ep
+cpack --config build-mccl-ep/CPackConfig.cmake -G TXZ
+```
+
 MCCL EP is a high-performance MCCL API extension for efficient Mixture-of-Experts (MoE) communication.
 It provides optimized dispatch and combine primitives for Expert Parallelism (EP) across distributed GPU systems
 implemented on top of MCCL Device API: Load-Store Accessible (LSA) and GPU-Initiated Networking (GIN) operations.

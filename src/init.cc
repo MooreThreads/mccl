@@ -11,6 +11,7 @@
  *************************************************************************/
 
 #include "mccl.h"
+#include "config_compat.h"
 #include "channel.h"
 #include "mtmlwrap.h"
 #include "gdrwrap.h"
@@ -28,6 +29,7 @@
 #include "mnmtl.h"
 #include <fcntl.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <assert.h>
 #include <dlfcn.h>
@@ -45,6 +47,7 @@
 #include "env.h"
 #include "mem_manager.h"
 #include "gin/gin_host.h"
+#include "auto_tuning.h"
 
 #define STR2(v) #v
 #define STR(v) STR2(v)
@@ -250,13 +253,17 @@ static mcclResult_t commFree(mcclComm_t comm) {
     return mcclSuccess;
 
   INFO(MCCL_INIT, "commFree START comm %p rank %d", comm, comm->rank);
-  MCCLCHECK(mcclCeFinalize(comm));
-
-  if (comm->symmetricSupport) {
-    MCCLCHECK(mcclRmaFinalize(comm));
-    MCCLCHECK(mcclSymkFinalize(comm));
-    MCCLCHECK(mcclDevrFinalize(comm));
+  int sharedResRefCount = 0;
+  if (comm->sharedRes) {
+    sharedResRefCount = mcclAtomicRefCountDecrement(&comm->sharedRes->refCount);
+    INFO(MCCL_INIT, "commFree sharedRes comm %p rank %d refCount %d", comm, comm->rank, sharedResRefCount);
+    if (sharedResRefCount == 0) {
+      // GIN Proxy progress walks queues and completion indices owned by the RMA
+      // context. Stop and join it before any RMA resource is released.
+      MCCLCHECK(mcclGinFinalize(comm));
+    }
   }
+  MCCLCHECK(mcclRmaCommFreeResources(comm));
   MCCLCHECK(mcclRasCommFini(comm));
 
   /* in commReclaim, we have guaranteed only last rank which calls mcclCommDestroy() will
@@ -297,26 +304,18 @@ static mcclResult_t commFree(mcclComm_t comm) {
   for (int channel=0; channel<MAXCHANNELS; channel++)
     MCCLCHECK(freeChannel(comm->channels+channel, comm->nRanks, 1, comm->localRanks));
 
-  // GIN may use proxy. We need to finalize it before destroying the proxy.
-  MCCLCHECK(mcclGinFinalize(comm));
-
-  int sharedResRefCount = 0;
-  if (comm->sharedRes) {
-    sharedResRefCount = mcclAtomicRefCountDecrement(&comm->sharedRes->refCount);
-    INFO(MCCL_INIT, "commFree sharedRes comm %p rank %d refCount %d", comm, comm->rank, sharedResRefCount);
-    if (sharedResRefCount == 0) {
-      for (int c=0; c<MAXCHANNELS; c++) {
-        if (comm->sharedRes->peers[c]) free(comm->sharedRes->peers[c]);
-        if (comm->sharedRes->devPeers[c]) mcclMusaFree(comm->sharedRes->devPeers[c]);
-      }
-      free(comm->sharedRes->tpRankToLocalRank);
-      MCCLCHECK(mcclStrongStreamDestruct(&comm->sharedRes->hostStream));
-      MCCLCHECK(mcclStrongStreamDestruct(&comm->sharedRes->deviceStream));
-      MUSACHECK(musaEventDestroy(comm->sharedRes->launchEvent));
-      MUSACHECK(musaEventDestroy(comm->sharedRes->scratchEvent));
-      MCCLCHECK(mcclProxyDestroy(comm));
-      free(comm->sharedRes);
+  if (comm->sharedRes && sharedResRefCount == 0) {
+    for (int c=0; c<MAXCHANNELS; c++) {
+      if (comm->sharedRes->peers[c]) free(comm->sharedRes->peers[c]);
+      if (comm->sharedRes->devPeers[c]) mcclMusaFree(comm->sharedRes->devPeers[c]);
     }
+    free(comm->sharedRes->tpRankToLocalRank);
+    MCCLCHECK(mcclStrongStreamDestruct(&comm->sharedRes->hostStream));
+    MCCLCHECK(mcclStrongStreamDestruct(&comm->sharedRes->deviceStream));
+    MUSACHECK(musaEventDestroy(comm->sharedRes->launchEvent));
+    MUSACHECK(musaEventDestroy(comm->sharedRes->scratchEvent));
+    MCCLCHECK(mcclProxyDestroy(comm));
+    free(comm->sharedRes);
   }
 
   if (comm->mtlsSupport) MCCLCHECK(mcclMtlsFree(comm));
@@ -348,7 +347,10 @@ static mcclResult_t commFree(mcclComm_t comm) {
 
   commPoison(comm); // poison comm before free to avoid comm reuse.
   MCCLCHECK(mcclProfilerPluginFinalize(comm));
-  if (sharedResRefCount == 0) MCCLCHECK(mcclNetFinalize(comm));
+  if (sharedResRefCount == 0) {
+    MCCLCHECK(mcclNetFinalize(comm));
+    MCCLCHECK(mcclRmaBackendFinalize(comm));
+  }
   mcclMusaContextDrop(comm->context);
   free(comm);
 
@@ -379,7 +381,7 @@ static mcclResult_t dmaBufSupported(struct mcclComm* comm) {
   (void) MUPFN(muDeviceGetAttribute(&flag, MU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, dev));
   if (flag == 0) return mcclInternalError;
 
-  // Try if sub allocation DMA-BUF export is available.
+  // Try if sub allocation DMA-BUF export is available (Wait support for SW-56197)
   MUdeviceptr ptr, exportedPtr;
   int fd;
   MUPFN(muMemAlloc(&ptr, MCCL_REC_PAGE_SIZE));
@@ -430,6 +432,8 @@ static mcclResult_t commAlloc(struct mcclComm* comm, struct mcclComm* parent, in
   comm->destructorHead = nullptr;
   comm->rank = rank;
   comm->nRanks = ndev;
+  comm->p2pMaxPeers = mcclTuning::resolveMaxP2pPeers(ndev, comm->config.maxP2pPeers);
+  comm->rmaState.rmaPluginIndex = -1;
 
   if (parent == NULL || !parent->shareResources) {
     struct mcclSharedResources* sharedRes = NULL;
@@ -445,10 +449,12 @@ static mcclResult_t commAlloc(struct mcclComm* comm, struct mcclComm* parent, in
     comm->sharedRes = sharedRes;
     sharedRes->refCount = 1;
     MCCLCHECK(mcclNetInit(comm));
+    MCCLCHECK(mcclRmaBackendInit(comm));
   } else {
     comm->sharedRes = parent->sharedRes;
     mcclAtomicRefCountIncrement(&parent->sharedRes->refCount);
     MCCLCHECK(mcclNetInitFromParent(comm, parent));
+    MCCLCHECK(mcclRmaBackendInitFromParent(comm, parent));
   }
 
   INFO(MCCL_INIT, "Using network %s", comm->mcclNet->name);
@@ -674,7 +680,7 @@ static mcclResult_t fillInfo(struct mcclComm* comm, struct mcclPeerInfo* info, u
     MCCLCHECK(int64ToBusId(info->busId, busId));
     MCCLCHECK(mcclMtmlDeviceGetHandleByPciBusId(busId, &mtmlDev));
     info->fabricInfo.state = MTML_GPU_FABRIC_STATE_NOT_SUPPORTED;
-    (void) mcclMtmlDeviceGetGpuFabricInfoV(mtmlDev, &info->fabricInfo);
+    (void) mcclMtmlDeviceGetGpuFabricInfoV(mtmlDev, &info->fabricInfo, busId);
     if (info->fabricInfo.state != MTML_GPU_FABRIC_STATE_NOT_SUPPORTED) {
       unsigned long uuid0 = 0;
       unsigned long uuid1 = 0;
@@ -727,7 +733,7 @@ static mcclResult_t setupChannel(struct mcclComm* comm, int channelId, int rank,
 // TODO: need support LL128 and set DEFAULT_LL128_BUFFSIZE 
 //#define DEFAULT_LL128_BUFFSIZE (MCCL_LL128_ELEMS_PER_THREAD*MCCL_LL128_MAX_NTHREADS*MCCL_STEPS*sizeof(uint64_t))
 #define DEFAULT_LL128_BUFFSIZE 0 
-#define DEFAULT_BUFFSIZE (1 << 22) /* 4MiB */
+#define DEFAULT_BUFFSIZE mcclTuning::DefaultSimpleBuffer
 MCCL_PARAM(BuffSize, "BUFFSIZE", -2);
 MCCL_PARAM(LlBuffSize, "LL_BUFFSIZE", -2);
 MCCL_PARAM(Ll128BuffSize, "LL128_BUFFSIZE", -2);
@@ -735,6 +741,13 @@ MCCL_PARAM(Ll128BuffSize, "LL128_BUFFSIZE", -2);
 MCCL_PARAM(P2pNetChunkSize, "P2P_NET_CHUNKSIZE", (1 << 21)); /* 2048 kB */
 MCCL_PARAM(P2pPciChunkSize, "P2P_PCI_CHUNKSIZE", (1 << 17)); /* 128 kB */
 MCCL_PARAM(P2pMtlChunkSize, "P2P_MTL_CHUNKSIZE", (1 << 22)); /* 4096 kB */
+// Dense AllToAll reads its source through the peer's local SIMPLE FIFO. A
+// larger dedicated chunk/FIFO overlaps that copy with the MTLink read, while
+// keeping the general collective buffers (and MCCL_BUFFSIZE) unchanged.
+MCCL_PARAM(P2pAlltoallChunkSize, "P2P_ALLTOALL_CHUNKSIZE", (1 << 23)); /* 8192 kB */
+MCCL_PARAM(P2pAlltoallFifoSize, "P2P_ALLTOALL_FIFO_SIZE", (64 << 20)); /* 64 MiB */
+
+extern int64_t mcclParamP2pReadEnable();
 
 static mcclResult_t computeBuffSizes(struct mcclComm* comm) {
   int64_t envs[MCCL_NUM_PROTOCOLS] = { mcclParamLlBuffSize(), mcclParamLl128BuffSize(), mcclParamBuffSize() };
@@ -744,33 +757,92 @@ static mcclResult_t computeBuffSizes(struct mcclComm* comm) {
     comm->buffSizes[p] = envs[p] != -2 ? envs[p] : defaults[p];
   }
 
-  if (comm->nNodes > 1) comm->p2pChunkSize = mcclParamP2pNetChunkSize();
-  else if (comm->isAllMtlink) comm->p2pChunkSize = mcclParamP2pMtlChunkSize();
-  else comm->p2pChunkSize = mcclParamP2pPciChunkSize();
+  comm->buffSizes[MCCL_PROTO_SIMPLE] = mcclTuning::simpleBuffer(envs[MCCL_PROTO_SIMPLE]);
+  if (comm->buffSizes[MCCL_PROTO_SIMPLE] < MCCL_STEPS) {
+    WARN("Invalid requested SIMPLE buffer size %ld", (long)envs[MCCL_PROTO_SIMPLE]);
+    return mcclInvalidArgument;
+  }
+  if (comm->sharedRes->owner != comm) {
+    // Reusing parent connections also reuses their physical slot strides.
+    // Never infer a different capacity from the child's smaller topology.
+    comm->buffSizes[MCCL_PROTO_SIMPLE] = comm->sharedRes->tpSimpleBuffSize;
+    comm->autoTuning = comm->sharedRes->tpAutoTuning;
+    INFO(MCCL_TUNING, "Shared communicator inherits SIMPLE capacity %d and profile %d from owner",
+         comm->buffSizes[MCCL_PROTO_SIMPLE], comm->autoTuning);
+  } else {
+    comm->sharedRes->tpSimpleBuffSize = comm->buffSizes[MCCL_PROTO_SIMPLE];
+    comm->sharedRes->tpAutoTuning = comm->autoTuning;
+  }
+  if (comm->buffSizes[MCCL_PROTO_SIMPLE] < MCCL_STEPS) {
+    WARN("Invalid SIMPLE buffer size %d", comm->buffSizes[MCCL_PROTO_SIMPLE]);
+    return mcclInvalidArgument;
+  }
+  // autoTuningP2p was agreed across all ranks before entering this function.
+  // A rank-local override test here can give send and recv different splits.
+  comm->autoTuningP2p = comm->autoTuningP2p && comm->autoTuning;
 
   // For multi-node 400G NET, size the communicator-level P2P buffer from the
   // SIMPLE collective buffer.  The per-operation work chunk is selected in
   // addP2pToPlan() according to the P2P API; this keeps enough buffer space
   // for SendRecv/Gather/Scatter when MCCL_BUFFSIZE is enlarged, while still
   // allowing AllToAll to use a smaller work chunk.
-  if (comm->nNodes > 1 && comm->maxNetBw >= 40.0f) {
-    const char* envMccl = getenv("MCCL_P2P_NET_CHUNKSIZE");
-    if (envMccl == nullptr) {
-      comm->p2pChunkSize = comm->buffSizes[MCCL_PROTO_SIMPLE] / MCCL_STEPS;
-    }
-  }
-
-  // Make sure P2P chunksize is not larger than coll chunksize.
-  if (comm->p2pChunkSize * MCCL_STEPS > comm->buffSizes[MCCL_PROTO_SIMPLE]) comm->p2pChunkSize = comm->buffSizes[MCCL_PROTO_SIMPLE]/MCCL_STEPS;
+  // Resolve explicit values through the same environment/plugin path as the
+  // parameter accessor. A raw getenv() here would miss env-plugin values.
+  const char* explicitNetChunk = mcclGetEnv("MCCL_P2P_NET_CHUNKSIZE");
+  // Split communicators inherit the owner's explicit-override state. Reading
+  // each process's environment independently would make their policy drift.
+  comm->p2pChunkSizeExplicit = comm->sharedRes->owner == comm
+      ? explicitNetChunk != nullptr
+      : comm->sharedRes->tpP2pChunkSizeExplicit;
+  comm->p2pChunkSize = mcclTuning::p2pBufferChunk(
+      {comm->nNodes, comm->nRanks, comm->maxNetBw}, comm->isAllMtlink,
+      comm->buffSizes[MCCL_PROTO_SIMPLE], MCCL_STEPS,
+      mcclParamP2pNetChunkSize(), mcclParamP2pMtlChunkSize(), mcclParamP2pPciChunkSize(),
+      comm->p2pChunkSizeExplicit,
+      comm->sharedRes->owner == comm ? 0 : comm->sharedRes->tpP2pChunkSize);
 
   if (comm->sharedRes->owner != comm) {
     /* make sure split comm p2pChunkSize won't exceed shared p2pChunkSize. */
     comm->p2pChunkSize = std::min(comm->p2pChunkSize, comm->sharedRes->tpP2pChunkSize);
   } else {
     comm->sharedRes->tpP2pChunkSize = comm->p2pChunkSize;
+    comm->sharedRes->tpP2pChunkSizeExplicit = comm->p2pChunkSizeExplicit;
+  }
+
+  // Restrict the larger FIFO to the validated dense shape. CE uses a different
+  // proxy pipeline and must not reserve this read-path buffer.
+  comm->p2pAlltoallBufferSize = comm->p2pAlltoallChunkSize = 0;
+  if (comm->sharedRes->owner != comm) {
+    // sharedRes->peers[] connectors are shared by every split comm. The first
+    // comm to use a connector fixes its FIFO size, so all split comms must use
+    // the owner's geometry even when a child performs the first P2P operation.
+    comm->p2pAlltoallBufferSize = comm->sharedRes->tpP2pAlltoallBufferSize;
+    comm->p2pAlltoallChunkSize = comm->sharedRes->tpP2pAlltoallChunkSize;
+  } else {
+    if (comm->nNodes == 1 && comm->nRanks == 8 && comm->isAllMtlink &&
+        comm->musaArch == 320 && comm->minCompCap == 32 && comm->maxCompCap == 32 &&
+        !mcclP2pUsesMemcpy() && mcclParamP2pReadEnable() != 0) {
+      int chunkSize = std::min<int64_t>(mcclParamP2pAlltoallChunkSize(), 8 << 20);
+      // Only enlarge when this exceeds the generic P2P chunk. Sizing is
+      // independent of MCCL_BUFFSIZE so an explicit 20M setting keeps the win.
+      if (chunkSize > comm->p2pChunkSize) {
+        comm->p2pAlltoallChunkSize = chunkSize;
+        comm->p2pAlltoallBufferSize = std::max<int64_t>(chunkSize * MCCL_STEPS,
+                                                         mcclParamP2pAlltoallFifoSize());
+      }
+    }
+    comm->sharedRes->tpP2pAlltoallBufferSize = comm->p2pAlltoallBufferSize;
+    comm->sharedRes->tpP2pAlltoallChunkSize = comm->p2pAlltoallChunkSize;
   }
 
   INFO(MCCL_INIT, "P2P Chunksize set to %d", comm->p2pChunkSize);
+  if (comm->p2pChunkSize < 8) {
+    WARN("Invalid P2P chunk size %d", comm->p2pChunkSize);
+    return mcclInvalidArgument;
+  }
+  INFO(MCCL_TUNING, "Tuning capacity: profile %s SIMPLE %d P2P %d (explicit BUFFSIZE %d)",
+       comm->autoTuning ? "s5000-granularity" : "legacy",
+       comm->buffSizes[MCCL_PROTO_SIMPLE], comm->p2pChunkSize, envs[MCCL_PROTO_SIMPLE] != -2);
   return mcclSuccess;
 }
 
@@ -917,6 +989,10 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
     int cpuArch;
     int cpuVendor;
     int localRanks;
+    int allMtlink;
+    int explicitCollChannels;
+    int multiProcessorCount;
+    float maxNetBw;
   };
 
   int nChannelsOrig;
@@ -1137,6 +1213,18 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
 
   allGather3Data[rank].cpuArch = comm->cpuArch;
   allGather3Data[rank].cpuVendor = comm->cpuVendor;
+  MCCLCHECKGOTO(mcclTopoPathAllMTLink(comm->topo, &comm->isAllMtlink), ret, fail);
+  allGather3Data[rank].allMtlink = comm->isAllMtlink;
+  allGather3Data[rank].maxNetBw = comm->maxNetBw;
+  MUSACHECKGOTO(musaDeviceGetAttribute(&allGather3Data[rank].multiProcessorCount,
+      musaDevAttrMultiProcessorCount, comm->musaDev), ret, fail);
+  // Explicit channel/CTA settings retain their existing semantics. Buffsize,
+  // algorithm and protocol overrides do not disable channel selection.
+  allGather3Data[rank].explicitCollChannels = mcclGetEnv("MCCL_MIN_NCHANNELS") ||
+      mcclGetEnv("MCCL_MAX_NCHANNELS") || mcclGetEnv("MCCL_MIN_NRINGS") ||
+      mcclGetEnv("MCCL_MAX_NRINGS") || mcclGetEnv("MCCL_MIN_CTAS") ||
+      mcclGetEnv("MCCL_MAX_CTAS") || comm->config.minCTAs != 1 ||
+      comm->config.maxCTAs != MAXCHANNELS;
 
   comm->nChannels = std::min(treeGraph->nChannels, ringGraph->nChannels);
   MCCLCHECKGOTO(mcclTopoPreset(comm, graphs, &allGather3Data[rank].topoRanks), ret, fail);
@@ -1264,6 +1352,24 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
   }
   MCCLCHECK(mcclTopoPathAllMTLink(comm->topo, &comm->isAllMtlink));
   comm->isOneRPN = (comm->maxLocalRanks == 1);
+  {
+    bool allRanksMtlink = true;
+    bool explicitChannels = false;
+    int minMultiProcessorCount = allGather3Data[0].multiProcessorCount;
+    for (int r = 0; r < nranks; ++r) {
+      allRanksMtlink &= allGather3Data[r].allMtlink != 0;
+      explicitChannels |= allGather3Data[r].explicitCollChannels != 0;
+      minMultiProcessorCount = std::min(minMultiProcessorCount,
+          allGather3Data[r].multiProcessorCount);
+    }
+    comm->autoCollChannelTarget = mcclTuning::collectiveChannelTarget(
+        comm->minCompCap, comm->maxCompCap, comm->nNodes, comm->nRanks,
+        allRanksMtlink, explicitChannels, minMultiProcessorCount);
+    if (comm->autoCollChannelTarget > 0) {
+      INFO(MCCL_INIT, "Auto collective channels: min rank MPs %d, native target %d",
+           minMultiProcessorCount, comm->autoCollChannelTarget);
+    }
+  }
 
   MCCLCHECKGOTO(mcclCalloc(&rings, nranks*MAXCHANNELS), ret, fail);
   MCCLCHECKGOTO(mcclTopoPostset(comm, nodesFirstRank, nodesTreePatterns, allTopoRanks, rings, graphs, parent), ret, fail);
@@ -1283,6 +1389,19 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
   line[1023] = '\0';
   INFO(MCCL_INIT, "Trees%s", line);
 
+  {
+    bool allMtlink = true;
+    float minNetBw = allGather3Data[0].maxNetBw;
+    for (int r = 0; r < nranks; r++) {
+      allMtlink &= allGather3Data[r].allMtlink != 0;
+      minNetBw = std::min(minNetBw, allGather3Data[r].maxNetBw);
+    }
+    // The profile controls work granularity only. Physical SIMPLE capacity is
+    // always the explicit MCCL_BUFFSIZE value or the 4 MiB default.
+    comm->autoTuning = mcclTuning::bandwidthProfile(comm->minCompCap, comm->maxCompCap,
+        comm->nNodes, comm->nRanks, allMtlink, minNetBw);
+    comm->autoTuningP2p = comm->autoTuning;
+  }
   MCCLCHECKGOTO(computeBuffSizes(comm), ret, fail);
 
   // Compute nChannels per peer for p2p
@@ -1390,6 +1509,9 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
       // Connect p2p when using NVB path
       int nvbNpeers;
       MCCLCHECKGOTO(mcclTopoGetNvbGpus(comm->topo, comm->rank, &nvbNpeers, &nvbPeers), ret, fail);
+      // Keep communicator init cheap for AllToAll. Send/recv expands the
+      // connector set to the full communicator width when it is enqueued.
+      int nPreconnectChannels = mcclP2pPreconnectChannelsForApi(comm, mcclFuncAlltoAll);
       for (int r=0; r<nvbNpeers; r++) {
         int peer = nvbPeers[r];
         int sendRound=0, recvRound=0;
@@ -1397,7 +1519,7 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
         while (comm->p2pSchedule[recvRound].recvRank != peer) recvRound++;
         uint8_t sendBase = mcclP2pChannelBaseForRound(comm, sendRound);
         uint8_t recvBase = mcclP2pChannelBaseForRound(comm, recvRound);
-        for (int c=0; c<comm->p2pnChannelsPerPeer; c++) {
+        for (int c=0; c<nPreconnectChannels; c++) {
           int channelId;
           channelId = mcclP2pChannelForPart(comm->p2pnChannels, sendBase, c);
           if (comm->channels[channelId].peers[peer]->send[1].connected == 0) {
@@ -1592,11 +1714,58 @@ static mcclResult_t getParentRanks(int parentRanks, int parentRank, int* exclude
   return mcclSuccess;
 }
 
+// The release library contains device code for both PH1 (mp_31) and PH1S
+// (mp_32).  The runtime normally exposes the corresponding 310/320 compute
+// capability through musaDeviceGetAttribute.  Older runtimes may not expose
+// those attributes, so retain the platform-name fallback required by the
+// unified package contract.
+static int mcclArchFromDeviceName(const char* name) {
+  if (name == nullptr) return 0;
+  if (strcasestr(name, "s5000") != nullptr) return 310;
+  if (strcasestr(name, "s6000") != nullptr) return 320;
+  return 0;
+}
+
+static mcclResult_t mcclValidateDeviceArch(int musaDev, bool archAvailable,
+                                           int queriedArch, int* detectedArch) {
+  musaDeviceProp prop;
+  MUSACHECK(musaGetDeviceProperties(&prop, musaDev));
+  const int modelArch = mcclArchFromDeviceName(prop.name);
+
+  if (archAvailable && (queriedArch == 310 || queriedArch == 320)) {
+    if (modelArch != 0 && modelArch != queriedArch) {
+      WARN("MCCL device architecture conflict: device %d reports arch %d but model '%s' maps to mp_%d",
+           musaDev, queriedArch, prop.name, modelArch / 10);
+      return mcclInvalidArgument;
+    }
+    *detectedArch = queriedArch;
+    INFO(MCCL_INIT, "MCCL selected device arch mp_%d for device %d (model '%s')",
+         queriedArch / 10, musaDev, prop.name);
+    return mcclSuccess;
+  }
+
+  if (modelArch != 0) {
+    if (archAvailable && queriedArch != 0 && queriedArch != modelArch) {
+      WARN("MCCL device architecture conflict: queried arch %d and model '%s' maps to mp_%d",
+           queriedArch, prop.name, modelArch / 10);
+      return mcclInvalidArgument;
+    }
+    *detectedArch = modelArch;
+    INFO(MCCL_INIT, "MCCL selected fallback device arch mp_%d for device %d (model '%s')",
+         modelArch / 10, musaDev, prop.name);
+    return mcclSuccess;
+  }
+
+  WARN("MCCL unsupported device architecture: device %d arch=%d model='%s'; supported architectures are mp_31 and mp_32",
+       musaDev, queriedArch, prop.name);
+  return mcclInvalidArgument;
+}
+
 static mcclResult_t mcclCommInitRankFunc(struct mcclAsyncJob* job_) {
   struct mcclCommInitRankAsyncJob* job = (struct mcclCommInitRankAsyncJob*)job_;
   mcclComm_t comm = job->comm;
   mcclResult_t res = mcclSuccess;
-  int archMajor, archMinor;
+  int archMajor = -1, archMinor = -1;
   size_t maxLocalSizeBytes = 0;
   int musaDev = job->musaDev;
   int* parentRanks = NULL;
@@ -1605,13 +1774,24 @@ static mcclResult_t mcclCommInitRankFunc(struct mcclAsyncJob* job_) {
   double sum_timers = 0;
   uint64_t timers[TIMERS_INIT_COUNT] = {0};
   unsigned long long commIdHash;
+  musaError_t archMajorResult = musaSuccess;
+  musaError_t archMinorResult = musaSuccess;
+  bool archAvailable = false;
+  int queriedArch = 0;
 
   timers[TIMER_INIT_TOTAL] = clockNano();
   MUSACHECKGOTO(musaSetDevice(musaDev), res, fail);
   MUSACHECKGOTO(musaDeviceGetAttribute(&maxSharedMem, musaDevAttrMaxSharedMemoryPerBlockOptin, musaDev), res, fail);
-  MUSACHECKGOTO(musaDeviceGetAttribute(&archMajor, musaDevAttrComputeCapabilityMajor, musaDev), res, fail);
-  MUSACHECKGOTO(musaDeviceGetAttribute(&archMinor, musaDevAttrComputeCapabilityMinor, musaDev), res, fail);
-  musaArch = 100*archMajor + 10*archMinor;
+  archMajorResult = musaDeviceGetAttribute(&archMajor, musaDevAttrComputeCapabilityMajor, musaDev);
+  archMinorResult = musaDeviceGetAttribute(&archMinor, musaDevAttrComputeCapabilityMinor, musaDev);
+  archAvailable = archMajorResult == musaSuccess && archMinorResult == musaSuccess;
+  if (!archAvailable) {
+    WARN("MUSA device arch query unavailable for device %d; trying model fallback (major='%s', minor='%s')",
+         musaDev, musaGetErrorString(archMajorResult), musaGetErrorString(archMinorResult));
+    (void)musaGetLastError();
+  }
+  queriedArch = archAvailable ? 100*archMajor + 10*archMinor : 0;
+  MCCLCHECKGOTO(mcclValidateDeviceArch(musaDev, archAvailable, queriedArch, &musaArch), res, fail);
 
   timers[TIMER_INIT_KERNELS] = clockNano();
   MCCLCHECK(mcclInitKernelsForDevice(musaArch, maxSharedMem, &maxLocalSizeBytes));
@@ -1932,63 +2112,12 @@ static mcclResult_t copyCommConfig(mcclComm_t childComm, mcclComm_t parnet) {
 
 static mcclResult_t parseCommConfig(mcclComm_t comm, mcclConfig_t *config) {
   mcclResult_t ret = mcclSuccess;
-  /* config must not be NULL in this function */
-  mcclConfig_t defaultConfig = MCCL_CONFIG_INITIALIZER;
-  mcclConfig_t internalConfig = MCCL_CONFIG_INITIALIZER;
-  mcclConfig_t *internalConfigPtr;
-  size_t realSize;
-
-  internalConfig.magic = 0;
-  internalConfigPtr = &internalConfig;
-  if (config) {
-    memcpy((void*)&realSize, (void*)config, sizeof(size_t));
-    realSize = realSize > sizeof(mcclConfig_t) ? sizeof(mcclConfig_t) : realSize;
-    INFO(MCCL_INIT, "parseCommConfig input config size %zu realSize %zu currentSize %zu",
-         config->size, realSize, sizeof(mcclConfig_t));
-    memcpy((void*)internalConfigPtr, (void*)config, realSize);
-    if (internalConfigPtr->magic != 0xcafebeef) {
-      WARN("mcclConfig_t argument not initialized via MCCL_CONFIG_INITIALIZER");
-      ret = mcclInvalidArgument;
-      goto fail;
-    }
-
-    /* check version. */
-    if (internalConfigPtr->version < MCCL_VERSION(2, 14, 0)) {
-      internalConfigPtr->blocking = defaultConfig.blocking;
-    }
-
-    if (internalConfigPtr->version < MCCL_VERSION(2, 17, 0)) {
-      internalConfigPtr->cgaClusterSize = defaultConfig.cgaClusterSize;
-      internalConfigPtr->minCTAs = defaultConfig.minCTAs;
-      internalConfigPtr->maxCTAs = defaultConfig.maxCTAs;
-      internalConfigPtr->netName = defaultConfig.netName;
-    }
-
-    if (internalConfigPtr->version < MCCL_VERSION(2, 25, 0)) {
-      internalConfigPtr->trafficClass = defaultConfig.trafficClass;
-    }
-
-    if (internalConfigPtr->version < MCCL_VERSION(2, 27, 0)) {
-      internalConfigPtr->collnetEnable = defaultConfig.collnetEnable;
-      internalConfigPtr->CTAPolicy = defaultConfig.CTAPolicy;
-      internalConfigPtr->shrinkShare = defaultConfig.shrinkShare;
-      internalConfigPtr->mtlsCTAs = defaultConfig.mtlsCTAs;
-    }
-    if (internalConfigPtr->version < MCCL_VERSION(2, 28, 0)) {
-      internalConfigPtr->nChannelsPerNetPeer = defaultConfig.nChannelsPerNetPeer;
-      internalConfigPtr->mtlinkCentricSched = defaultConfig.mtlinkCentricSched;
-    }
-    if (internalConfigPtr->version < MCCL_VERSION(2, 29, 0)) {
-      internalConfigPtr->graphUsageMode = defaultConfig.graphUsageMode;
-      internalConfigPtr->maxP2pPeers = defaultConfig.maxP2pPeers;
-    }
-    if (internalConfigPtr->size <= 88) {
-      // Keep these experimental config fields internal for now. Some callers pass
-      // a new-size config without initializing the tail fields, which can otherwise
-      // turn stack garbage into mcclInvalidArgument during communicator init.
-      internalConfigPtr->graphUsageMode = defaultConfig.graphUsageMode;
-      internalConfigPtr->maxP2pPeers = defaultConfig.maxP2pPeers;
-    }
+  mcclConfig_t internalConfig;
+  mcclConfig_t* internalConfigPtr = &internalConfig;
+  MCCLCHECK(mcclConfigDecode(config, internalConfigPtr));
+  if (mcclConfigCheckExtensions(internalConfigPtr) != mcclSuccess) {
+    WARN("Explicit NCCL 2.32 config extensions are not yet supported");
+    return mcclInvalidUsage;
   }
 
   /* check input config attributes, -1 means user-undefined and we should use default value from MCCL. */
@@ -2101,23 +2230,7 @@ static mcclResult_t parseCommConfig(mcclComm_t comm, mcclConfig_t *config) {
   MCCL_CONFIG_DEFAULT(internalConfigPtr, maxP2pPeers, MCCL_CONFIG_UNDEF_INT, MCCL_CONFIG_UNDEF_INT, "maxP2pPeers", "%d");
 
   /* assign config to communicator */
-  comm->config.blocking = internalConfigPtr->blocking;
-  comm->config.cgaClusterSize = internalConfigPtr->cgaClusterSize;
-  comm->config.minCTAs = internalConfigPtr->minCTAs;
-  comm->config.maxCTAs = internalConfigPtr->maxCTAs;
-  comm->config.netName = internalConfigPtr->netName;
-  comm->config.splitShare = internalConfigPtr->splitShare;
-  comm->config.trafficClass = internalConfigPtr->trafficClass;
-  comm->config.commName = internalConfigPtr->commName;
-  comm->config.collnetEnable = internalConfigPtr->collnetEnable;
-  comm->config.CTAPolicy = internalConfigPtr->CTAPolicy;
-  comm->config.shrinkShare = internalConfigPtr->shrinkShare;
-  comm->config.mtlsCTAs = internalConfigPtr->mtlsCTAs;
-  comm->config.nChannelsPerNetPeer = internalConfigPtr->nChannelsPerNetPeer;
-  comm->config.mtlinkCentricSched = internalConfigPtr->mtlinkCentricSched;
-  comm->config.graphUsageMode = internalConfigPtr->graphUsageMode;
-  comm->config.numRmaCtx = internalConfigPtr->numRmaCtx;
-  comm->config.maxP2pPeers = internalConfigPtr->maxP2pPeers;
+  comm->config = internalConfig;
   MCCLCHECKGOTO(envConfigOverride(comm), ret, fail);
 
 exit:
@@ -3086,6 +3199,7 @@ const char* mcclGetErrorString(mcclResult_t code) {
     case mcclInvalidUsage           : return "invalid usage (run with MCCL_DEBUG=WARN for details)";
     case mcclRemoteError            : return "remote process exited or there was a network error";
     case mcclInProgress             : return "MCCL operation in progress";
+    case mcclTimeout                : return "timeout";
     default                         : return "unknown result code";
   }
 }
@@ -3104,7 +3218,7 @@ mcclResult_t mcclCommGetAsyncError(mcclComm_t comm, mcclResult_t *asyncError) {
   MCCLCHECK(PtrCheck(asyncError, "mcclGetAsyncError", "asyncError"));
 
   *asyncError = __atomic_load_n(&comm->asyncResult, __ATOMIC_ACQUIRE);
-  if (*asyncError == mcclSuccess && comm->proxyState) *asyncError = __atomic_load_n(&comm->proxyState->asyncResult, __ATOMIC_ACQUIRE);
+  if (*asyncError == mcclSuccess && comm->proxyState) MCCLCHECK(mcclProxyGetAsyncError(comm, asyncError));
 
   /* Check gin status */
   if (*asyncError == mcclSuccess && comm->sharedRes && comm->sharedRes->ginState.mcclGin) {

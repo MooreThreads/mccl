@@ -36,7 +36,10 @@ mcclResult_t mcclIpcSocketInit(mcclIpcSocket *handle, int rank, uint64_t hash, v
   handle->fd = -1;
   handle->socketName[0] = '\0';
   if ((fd = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) {
-    WARN("UDS: Socket creation error : %s (%d)", strerror(errno), errno);
+    int socketErrno = errno;
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                     "socket create failed domain=socket rank=%d hash=%lx fd=%d errno=%d error=%s",
+                     rank, hash, fd, socketErrno, strerror(socketErrno));
     return mcclSystemError;
   }
 
@@ -61,7 +64,10 @@ mcclResult_t mcclIpcSocketInit(mcclIpcSocket *handle, int rank, uint64_t hash, v
   cliaddr.sun_path[0] = '\0'; // Linux abstract socket trick
 #endif
   if (bind(fd, (struct sockaddr *)&cliaddr, sizeof(cliaddr)) < 0) {
-    WARN("UDS: Binding to socket %s failed : %s (%d)", temp, strerror(errno), errno);
+    int bindErrno = errno;
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                     "socket bind failed domain=socket rank=%d hash=%lx path=%s fd=%d errno=%d error=%s",
+                     rank, hash, temp, fd, bindErrno, strerror(bindErrno));
     close(fd);
     return mcclSystemError;
   }
@@ -136,7 +142,10 @@ mcclResult_t mcclIpcSocketRecvMsg(mcclIpcSocket *handle, void *hdr, int hdrLen, 
 
   while ((ret = recvmsg(handle->fd, &msg, 0)) <= 0) {
     if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-      WARN("UDS: Receiving data over socket failed : %d", errno);
+      int recvErrno = errno;
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                       "socket recv failed domain=socket socket=%s fd=%d hdrLen=%d recvResult=%d errno=%d error=%s",
+                       handle->socketName, handle->fd, hdrLen, ret, recvErrno, strerror(recvErrno));
       return mcclSystemError;
     }
     if (handle->abortFlag && __atomic_load_n(handle->abortFlag, __ATOMIC_ACQUIRE)) return mcclInternalError;
@@ -145,13 +154,19 @@ mcclResult_t mcclIpcSocketRecvMsg(mcclIpcSocket *handle, void *hdr, int hdrLen, 
   if (recvFd != NULL) {
     if (((cmptr = CMSG_FIRSTHDR(&msg)) != NULL) && (cmptr->cmsg_len == CMSG_LEN(sizeof(int)))) {
       if ((cmptr->cmsg_level != SOL_SOCKET) || (cmptr->cmsg_type != SCM_RIGHTS)) {
-        WARN("UDS: Receiving data over socket failed");
-      return mcclSystemError;
+        MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                         "socket control header invalid domain=socket socket=%s fd=%d cmsg_level=%d expected_level=%d cmsg_type=%d expected_type=%d cmsg_len=%zu expected_len=%zu",
+                         handle->socketName, handle->fd, cmptr->cmsg_level, SOL_SOCKET,
+                         cmptr->cmsg_type, SCM_RIGHTS, cmptr->cmsg_len, CMSG_LEN(sizeof(int)));
+        return mcclSystemError;
       }
 
       memmove(recvFd, CMSG_DATA(cmptr), sizeof(*recvFd));
     } else {
-      WARN("UDS: Receiving data over socket %s failed", handle->socketName);
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                       "socket control message missing domain=socket socket=%s fd=%d hdrLen=%d hasCmsg=%d actualLen=%zu expectedLen=%zu",
+                       handle->socketName, handle->fd, hdrLen, cmptr != NULL,
+                       cmptr != NULL ? cmptr->cmsg_len : 0, CMSG_LEN(sizeof(int)));
       return mcclSystemError;
     }
     TRACE(MCCL_INIT|MCCL_P2P, "UDS: Got recvFd %d from socket %s", *recvFd, handle->socketName);
@@ -224,7 +239,11 @@ mcclResult_t mcclIpcSocketSendMsg(mcclIpcSocket *handle, void *hdr, int hdrLen, 
   ssize_t sendResult;
   while ((sendResult = sendmsg(handle->fd, &msg, 0)) < 0) {
     if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-      WARN("UDS: Sending data over socket %s failed : %s (%d)", temp, strerror(errno), errno);
+      int sendErrno = errno;
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                       "socket send failed domain=socket rank=%d hash=%lx path=%s fd=%d sendFd=%d hdrLen=%d sendResult=%zd errno=%d error=%s",
+                       rank, hash, temp, handle->fd, sendFd, hdrLen, sendResult,
+                       sendErrno, strerror(sendErrno));
       return mcclSystemError;
     }
     if (handle->abortFlag && __atomic_load_n(handle->abortFlag, __ATOMIC_ACQUIRE)) return mcclInternalError;

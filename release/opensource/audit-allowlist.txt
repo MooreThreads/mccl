@@ -1,0 +1,7 @@
+# Accepted upstream/third-party strings that are not internal leaks.
+# Keep entries narrow and documented; do not use this file for new internal material.
+
+# Vendored MTTX code contains Android application-data paths, not internal
+# absolute paths of the build or test environment.
+^src/include/mttx3/mttxDetail/mttxExtInit\.h:.*/data/data/
+^src/include/mttx3/mttxDetail/mttxInit\.h:.*/data/data/

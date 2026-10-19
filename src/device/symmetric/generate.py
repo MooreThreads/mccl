@@ -111,7 +111,10 @@ def enumerate_kernels():
         yield Rec(coll="ReduceScatter", algo=algo, red=red, ty=ty)
 
 def required_musa(k):
-  musart, arch, specific_sms  = 0, 600, None
+  # Plain peer-pointer kernels use native MUSA LD/ST, not CUDA SM60 instructions.
+  # Multicast and GIN retain their independent capability gates below.
+  plain = k.algo in ("RSxLD_AGxST", "ST", "LD")
+  musart, arch, specific_sms = (0, 310, None) if plain else (0, 600, None)
   is_mtls = k.algo in mtls_algos_by_coll.get(k.coll, [])
   if is_mtls:
     musart = max(musart, 40310)
@@ -126,6 +129,8 @@ def required_musa(k):
         musart = 40370
         arch = None
         specific_sms = ["100a", "101a", "100f", "101f", "120a", "121a"]
+  if k.algo == "RailRing_LsaSTMC" or (k.algo == "RailA2A_LsaLD" and k.ty == "f32" and k.red == "sum"):
+    musart, arch, specific_sms = 0, 310, None
   return (musart, arch, specific_sms)
 
 ################################################################################

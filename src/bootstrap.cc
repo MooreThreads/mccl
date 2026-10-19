@@ -120,7 +120,9 @@ mcclResult_t bootstrapNetInit() {
         MCCLCHECK(mcclFindInterfaceMatchSubnet(bootstrapNetIfName, &bootstrapNetIfAddr, &remoteAddr, MAX_IF_NAME_SIZE,
                                                &nIfs));
         if (nIfs <= 0) {
-          WARN("NET/Socket : No usable listening interface found");
+          MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                           "bootstrap interface match failed remote=%s interface=%s matched=%d",
+                           env, bootstrapNetIfName, nIfs);
           return mcclSystemError;
         }
       } else {

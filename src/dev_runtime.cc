@@ -11,6 +11,7 @@
  *************************************************************************/
 
 #include "dev_runtime.h"
+#include "config_compat.h"
 #include "comm.h"
 #include "device.h"
 #include "transport.h"
@@ -18,11 +19,15 @@
 #include "mccl_device.h"
 #include "argcheck.h"
 #include "mem_manager.h"
+#include "host_overlay.h"
 #include "mccl_device/net_device.h"
 #include "gin/gin_host.h"
 #include "rma/rma_proxy.h"
+#include "dev_runtime_legacy.h"
 
 #include <mutex>
+#include <sys/mman.h>
+#include <unistd.h>
 
 MCCL_PARAM(WinStride, "WIN_STRIDE", -1);
 MCCL_PARAM(LsaTeamSize, "LSA_TEAM_SIZE", 0);
@@ -50,10 +55,32 @@ struct mcclDevCommCompat {
   mcclResult_t (*commPropertiesFilter)(mcclComm_t comm, struct mcclCommProperties* props);
 };
 
+enum mcclApiLayoutVersion {
+  MCCL_API_LAYOUT_INVALID = 0,
+  MCCL_API_LAYOUT_V1 = 1,
+  MCCL_API_LAYOUT_V2 = 2,
+};
+
+static enum mcclApiLayoutVersion mcclCommPropertiesLayoutVersion(size_t size, unsigned int version) {
+  if (size == sizeof(mcclCommPropertiesLegacy) || size == MCCL_COMM_PROPERTIES_V1_SIZE)
+    return MCCL_API_LAYOUT_V1;
+  if ((size == sizeof(mcclCommPropertiesCapabilitiesLegacy) || size == MCCL_COMM_PROPERTIES_V2_SIZE) &&
+      version >= MCCL_COMM_PROPERTIES_V2_MIN_VERSION) return MCCL_API_LAYOUT_V2;
+  return MCCL_API_LAYOUT_INVALID;
+}
+
+static enum mcclApiLayoutVersion mcclDevCommRequirementsLayoutVersion(size_t size, unsigned int version) {
+  if (size == MCCL_DEV_COMM_REQUIREMENTS_V1_SIZE || size == mcclLegacyRequirementsSize)
+    return MCCL_API_LAYOUT_V1;
+  if ((size == sizeof(mcclDevCommRequirements) && version >= MCCL_DEV_COMM_REQUIREMENTS_V2_MIN_VERSION) ||
+      (size == sizeof(mcclDevCommRequirementsCapabilitiesLegacy) && version >= MCCL_VERSION(2,32,4)))
+    return MCCL_API_LAYOUT_V2;
+  return MCCL_API_LAYOUT_INVALID;
+}
+
 static mcclResult_t getMcclVersionCompat(unsigned int compiledVersion, struct mcclDevCommCompat** devCompatPtr) {
-  // Mirror NCCL's behavior: reject when not backward compatible.
-  // MCCL currently doesn't ship multiple compatibility shims here, so we accept
-  // any version up to the current runtime version.
+  // Reject future headers. Legacy MCCL layouts with the same version number
+  // are distinguished by the Requirements / Properties size below.
   if (compiledVersion > MCCL_VERSION(MCCL_MAJOR, MCCL_MINOR, MCCL_PATCH)) {
     char compiledBuf[16], runtimeBuf[16];
     WARN("MCCL library is not backwards compatible. This application was compiled with MCCL version %s, but is running with MCCL library version %s.",
@@ -134,7 +161,27 @@ struct mcclDevrMemory {
   size_t* segmentSizes;
   int numGinSegments;
   struct multiSegmentGinInfo* ginSegmentInfos;
+  int winFlags;
+  bool ginRegistered;
+  bool singleAllocation; // (primaryAddr,size,memHandle) describe one real allocation
 };
+
+enum mcclDevrRegisterCapability {
+  mcclDevrRegisterGin = 1 << 0,
+  mcclDevrRegisterLsa = 1 << 1,
+  mcclDevrRegisterRma = 1 << 2,
+  mcclDevrRegisterCft = 1 << 3
+};
+
+static int mcclDevrRegisterMaskFromWinFlags(int winFlags) {
+  if (winFlags & MCCL_WIN_GIN_ONLY) return mcclDevrRegisterGin;
+  return mcclDevrRegisterGin | mcclDevrRegisterLsa |
+         mcclDevrRegisterRma | mcclDevrRegisterCft;
+}
+
+static bool mcclDevrWinRegEnabled(int winFlags, mcclDevrRegisterCapability capability) {
+  return (mcclDevrRegisterMaskFromWinFlags(winFlags) & capability) != 0;
+}
 
 static void symMemoryFreeSegmentMetadata(struct mcclDevrMemory* mem) {
   if (mem == nullptr) return;
@@ -146,29 +193,188 @@ static void symMemoryFreeSegmentMetadata(struct mcclDevrMemory* mem) {
   mem->numGinSegments = 0;
 }
 
-static mcclResult_t symMemoryInitSegmentMetadata(struct mcclDevrMemory* mem, int numSegments, bool hasSysmemSegment) {
+static mcclResult_t symMemoryInitSegmentMetadata(struct mcclDevrMemory* mem, int numSegments,
+                                                 bool hasSysmemSegment, size_t deviceSegmentSize) {
   if (mem == nullptr) return mcclInternalError;
-  // TODO: Detect real physical segments and HOST_NUMA ranges instead of rejecting them.
-  if (numSegments != 1 || hasSysmemSegment) return mcclInvalidArgument;
+  // This compatibility helper only describes the historical device[/host]
+  // shape.  Three-segment (device/host/device) layouts must come from the
+  // discovered metadata path, otherwise the suffix would be silently lost.
+  if (numSegments < 1 || numSegments > 2) return mcclInvalidArgument;
+  if (hasSysmemSegment && numSegments < 2) return mcclInvalidArgument;
+  if (deviceSegmentSize == 0 || deviceSegmentSize > mem->size) return mcclInvalidArgument;
   symMemoryFreeSegmentMetadata(mem);
 
-  mem->segmentSizes = (size_t*)calloc(1, sizeof(size_t));
-  mem->ginSegmentInfos = (struct multiSegmentGinInfo*)calloc(1, sizeof(struct multiSegmentGinInfo));
+  mem->segmentSizes = (size_t*)calloc(numSegments, sizeof(size_t));
+  mem->ginSegmentInfos = (struct multiSegmentGinInfo*)calloc(numSegments, sizeof(struct multiSegmentGinInfo));
   if (mem->segmentSizes == nullptr || mem->ginSegmentInfos == nullptr) {
     symMemoryFreeSegmentMetadata(mem);
     return mcclInternalError;
   }
 
-  mem->numSegments = 1;
-  mem->segmentSizes[0] = mem->size;
-  mem->numGinSegments = 1;
+  mem->numSegments = numSegments;
+  mem->segmentSizes[0] = deviceSegmentSize;
+  mem->numGinSegments = numSegments;
   mem->ginSegmentInfos[0].segmentSize = mem->size;
   mem->ginSegmentInfos[0].memType = MU_MEM_LOCATION_TYPE_DEVICE;
   for (int i = 0; i < MCCL_GIN_MAX_CONTEXTS; i++) {
     mem->ginSegmentInfos[0].ginHostWins[i] = mem->ginHostWins[i];
     mem->ginSegmentInfos[0].ginDevWins[i] = mem->ginDevWins[i];
   }
+  if (numSegments == 2) {
+    mem->segmentSizes[1] = mem->size - deviceSegmentSize;
+    mem->ginSegmentInfos[0].segmentSize = deviceSegmentSize;
+    mem->ginSegmentInfos[1].segmentSize = mem->size - deviceSegmentSize;
+    mem->ginSegmentInfos[1].memType = MU_MEM_LOCATION_TYPE_HOST_NUMA;
+  }
   return mcclSuccess;
+}
+
+static mcclResult_t symMemoryInitDiscoveredSegmentMetadata(
+    struct mcclDevrMemory* mem, int numSegments, const size_t* sizes,
+    const int* memTypes) {
+  if (mem == nullptr || sizes == nullptr || memTypes == nullptr ||
+      numSegments < 1 || numSegments > 3) return mcclInvalidArgument;
+  symMemoryFreeSegmentMetadata(mem);
+  mem->segmentSizes = (size_t*)calloc(numSegments, sizeof(size_t));
+  mem->ginSegmentInfos = (struct multiSegmentGinInfo*)calloc(
+      numSegments, sizeof(struct multiSegmentGinInfo));
+  if (mem->segmentSizes == nullptr || mem->ginSegmentInfos == nullptr) {
+    symMemoryFreeSegmentMetadata(mem);
+    return mcclInternalError;
+  }
+  mem->numSegments = numSegments;
+  mem->numGinSegments = numSegments;
+  size_t total = 0;
+  for (int i = 0; i < numSegments; i++) {
+    if (sizes[i] == 0 || sizes[i] > mem->size - total ||
+        (memTypes[i] != MU_MEM_LOCATION_TYPE_DEVICE &&
+         memTypes[i] != MU_MEM_LOCATION_TYPE_HOST_NUMA)) {
+      symMemoryFreeSegmentMetadata(mem);
+      return mcclInvalidArgument;
+    }
+    mem->segmentSizes[i] = sizes[i];
+    mem->ginSegmentInfos[i].segmentSize = sizes[i];
+    mem->ginSegmentInfos[i].memType = (MUmemLocationType)memTypes[i];
+    total += sizes[i];
+  }
+  if (total != mem->size) {
+    symMemoryFreeSegmentMetadata(mem);
+    return mcclInvalidArgument;
+  }
+  return mcclSuccess;
+}
+
+// The overlay compatibility path deliberately uses a device VMM prefix and a
+// normal Linux mapping for the suffix.  MUSA reports the prefix through
+// muMemGetAddressRange. Validate the compatibility overlay's Linux VMA
+// attributes and residency before classifying it as a host range.
+static bool mcclHostOverlaySuffixMapped(void* base, size_t offset, size_t size) {
+  return mcclHostOverlayRangeValid(base, offset, size);
+}
+
+// Probe the exact VMM query contract once per communicator.  A successful
+// return code alone is insufficient: some driver paths return success but an
+// empty or over-wide range.  The fallback granule scanner is selected when
+// this probe cannot recover the known mapping range.
+static bool mcclProbeAddressRange(struct mcclComm* comm, size_t granularity) {
+  if (comm == nullptr || granularity == 0) return false;
+  MUmemAllocationProp prop = {};
+  prop.type = MU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = MU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = comm->musaDev;
+  prop.requestedHandleTypes = MU_MEM_HANDLE_TYPE_NONE;
+  MUmemGenericAllocationHandle handle = 0;
+  MUdeviceptr base = 0, queriedBase = 0;
+  size_t queriedSize = 0;
+  bool ok = false;
+  if (pfn_muMemCreate(&handle, granularity, &prop, 0) != MUSA_SUCCESS) goto done;
+  if (pfn_muMemAddressReserve(&base, granularity, 0, 0, 0) != MUSA_SUCCESS) goto done;
+  if (pfn_muMemMap(base, granularity, 0, handle, 0) != MUSA_SUCCESS) goto done;
+  {
+    MUmemAccessDesc access = {};
+    access.location.type = MU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = comm->musaDev;
+    access.flags = MU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (pfn_muMemSetAccess(base, granularity, &access, 1) != MUSA_SUCCESS) goto done;
+  }
+  if (pfn_muMemGetAddressRange(&queriedBase, &queriedSize, base) == MUSA_SUCCESS &&
+      queriedBase == base && queriedSize == granularity) {
+    ok = true;
+  }
+done:
+  if (base != 0) {
+    (void)pfn_muMemUnmap(base, granularity);
+    (void)pfn_muMemAddressFree(base, granularity);
+  }
+  if (handle != 0) (void)pfn_muMemRelease(handle);
+  INFO(MCCL_INIT, "VMM address-range capability: %s (granularity=%zu, queriedBase=%p, queriedSize=%zu)",
+       ok ? "native" : "fallback-scan", granularity, (void*)queriedBase, queriedSize);
+  return ok;
+}
+
+// Compatibility discovery for drivers where muMemGetAddressRange cannot
+// report a mapped VMM allocation.  The producer must keep every segment
+// granularity-aligned.  Failed retain calls are accepted only for mapped host
+// pages; an unmapped hole is rejected instead of being silently registered.
+static mcclResult_t mcclDiscoverSegmentsByGranule(
+    struct mcclComm* comm, void* userPtr, size_t userSize, size_t granularity,
+    size_t* segmentSizes, int* segmentTypes, int maxSegments, int* numSegments,
+    MUmemGenericAllocationHandle* firstHandle) {
+  if (comm == nullptr || userPtr == nullptr || userSize == 0 ||
+      granularity == 0 || segmentSizes == nullptr || segmentTypes == nullptr ||
+      numSegments == nullptr || firstHandle == nullptr ||
+      userSize % granularity != 0) return mcclInvalidArgument;
+  *numSegments = 0;
+  *firstHandle = 0;
+  auto failScan = [&]() {
+    if (*firstHandle != 0) (void)pfn_muMemRelease(*firstHandle);
+    *firstHandle = 0;
+    return mcclInvalidArgument;
+  };
+  const uintptr_t base = reinterpret_cast<uintptr_t>(userPtr);
+  int currentType = -1;
+  size_t currentSize = 0;
+  for (size_t offset = 0; offset < userSize; offset += granularity) {
+    MUmemGenericAllocationHandle handle = 0;
+    int type = MU_MEM_LOCATION_TYPE_HOST_NUMA;
+    MUresult r = pfn_muMemRetainAllocationHandle(&handle,
+        reinterpret_cast<void*>(base + offset));
+    if (r == MUSA_SUCCESS) {
+      MUmemAllocationProp prop = {};
+      MUresult pr = pfn_muMemGetAllocationPropertiesFromHandle(&prop, handle);
+      if (pr != MUSA_SUCCESS || prop.location.type != MU_MEM_LOCATION_TYPE_DEVICE) {
+        (void)pfn_muMemRelease(handle);
+        return failScan();
+      }
+      type = MU_MEM_LOCATION_TYPE_DEVICE;
+      if (*firstHandle == 0 && offset == 0) *firstHandle = handle;
+      else (void)pfn_muMemRelease(handle);
+    } else if (!mcclHostOverlaySuffixMapped(userPtr, offset, granularity)) {
+      return failScan();
+    }
+    if (currentType != type && currentSize != 0) {
+      if (*numSegments >= maxSegments) return failScan();
+      segmentSizes[*numSegments] = currentSize;
+      segmentTypes[*numSegments] = currentType;
+      *numSegments += 1;
+      currentSize = 0;
+    }
+    currentType = type;
+    currentSize += granularity;
+  }
+  if (currentSize == 0 || *numSegments >= maxSegments) return failScan();
+  segmentSizes[*numSegments] = currentSize;
+  segmentTypes[*numSegments] = currentType;
+  *numSegments += 1;
+  if (*firstHandle == 0) {
+    return failScan();
+  }
+  return mcclSuccess;
+}
+
+static mcclResult_t symMemoryInitSegmentMetadata(struct mcclDevrMemory* mem, int numSegments,
+                                                 bool hasSysmemSegment) {
+  return symMemoryInitSegmentMetadata(mem, numSegments, hasSysmemSegment, mem ? mem->size : 0);
 }
 
 struct mcclDevrWindowSorted {
@@ -207,15 +413,19 @@ static void mcclTrackWindowPersistBestEffort(struct mcclComm* comm,
     WARN("MemManager: best-effort persist track skipped for window mem=%p "
          "size=%zu ret=%d",
          win->trackedMemAddr, win->trackedMemSize, ret);
+  } else {
+    win->trackedPersist = true;
   }
 }
 
 static void mcclUntrackWindowPersistBestEffort(struct mcclComm* comm,
                                                struct mcclDevrWindow* win) {
   if (comm == nullptr || win == nullptr || comm->memManager == nullptr ||
-      win->trackedMemAddr == nullptr || win->trackedMemSize == 0) {
+      win->trackedMemAddr == nullptr || win->trackedMemSize == 0 ||
+      !win->trackedPersist) {
     return;
   }
+  win->trackedPersist = false;
 
   mcclResult_t ret =
       mcclMemUntrack(comm->memManager, win->trackedMemAddr,
@@ -264,6 +474,11 @@ mcclResult_t mcclDevrInitOnce(struct mcclComm* comm) {
   memProp.requestedHandleTypes = mcclMuMemHandleType;
   memProp.location.id = comm->musaDev;
   MUCHECKGOTO(muMemGetAllocationGranularity(&devr->granularity, &memProp, MU_MEM_ALLOC_GRANULARITY_RECOMMENDED), ret, fail_lsaRankList);
+  devr->addressRangeSupported = mcclProbeAddressRange(comm, devr->granularity);
+  if (getenv("MCCL_FORCE_VMM_GRANULE_SCAN") != nullptr) {
+    devr->addressRangeSupported = false;
+    INFO(MCCL_INIT, "VMM address-range capability forced to fallback-scan by MCCL_FORCE_VMM_GRANULE_SCAN");
+  }
 
   devr->bigSize = mcclParamWinStride();
   if (-devr->bigSize <= 1) {
@@ -311,9 +526,13 @@ mcclResult_t mcclDevrFinalize(struct mcclComm* comm) {
       musaStreamDestroy(stream);
     }
   }
-  MUdeviceptr flatAddr = reinterpret_cast<MUdeviceptr>(devr->lsaFlatBase);
-  MUCHECKIGNORE(muMemUnmap(flatAddr, devr->lsaSize*devr->bigSize));
-  MUCHECKIGNORE(muMemAddressFree(flatAddr, devr->lsaSize*devr->bigSize));
+  // Like NCCL, release the lazily reserved LSA arena only if it exists.
+  // GIN-only windows can initialize devr without ever allocating this arena.
+  if (devr->lsaFlatBase != nullptr) {
+    MUdeviceptr flatAddr = reinterpret_cast<MUdeviceptr>(devr->lsaFlatBase);
+    MUCHECKIGNORE(muMemUnmap(flatAddr, devr->lsaSize*devr->bigSize));
+    MUCHECKIGNORE(muMemAddressFree(flatAddr, devr->lsaSize*devr->bigSize));
+  }
   mcclShadowPoolDestruct(&devr->shadows);
   mcclSpaceDestruct(&devr->bigSpace);
   free(devr->lsaRankList);
@@ -324,8 +543,10 @@ mcclResult_t mcclDevrFinalize(struct mcclComm* comm) {
 ////////////////////////////////////////////////////////////////////////////////
 
 static mcclResult_t symMemoryMapLsaTeam(
-    struct mcclComm* comm, MUmemGenericAllocationHandle memHandle, size_t size, size_t bigOffset
+    struct mcclComm* comm, MUmemGenericAllocationHandle memHandle, size_t size, size_t bigOffset,
+    int winFlags
   ) {
+  if (!mcclDevrWinRegEnabled(winFlags, mcclDevrRegisterLsa)) return mcclSuccess;
   mcclResult_t ret = mcclSuccess;
   struct mcclDevrState* devr = &comm->devrState;
   MUmemAccessDesc accessDesc = {};
@@ -529,10 +750,13 @@ static void symTeamDestroyAll(struct mcclComm* comm) {
 
 static bool symMemoryNeedsRmaProxy(struct mcclComm* comm) {
   return comm->config.numRmaCtx > 0 &&
-      (comm->sharedRes->ginState.ginType == MCCL_NET_DEVICE_GIN_PROXY || comm->nNodes > 1);
+      (mcclRmaPluginRequested() ||
+       comm->sharedRes->ginState.ginType == MCCL_NET_DEVICE_GIN_PROXY ||
+       comm->nNodes > 1);
 }
 
 static mcclResult_t symMemoryRegisterRma(struct mcclComm* comm, struct mcclDevrMemory* mem) {
+  if (!mcclDevrWinRegEnabled(mem->winFlags, mcclDevrRegisterRma)) return mcclSuccess;
   MCCLCHECK(mcclRmaProxyConnectOnce(comm));
   MCCLCHECK(mcclRmaProxyRegister(comm, mem->primaryAddr, mem->size, mem->rmaHostWins));
   return mcclSuccess;
@@ -542,21 +766,44 @@ static mcclResult_t symMemoryRefreshGinSegmentWindows(struct mcclDevrMemory* mem
   if (mem == nullptr) return mcclInternalError;
   if (mem->numGinSegments == 0 || mem->ginSegmentInfos == nullptr) return mcclInternalError;
   for (int i = 0; i < mem->numGinSegments; i++) {
-    // TODO: Register each mixed/HOST_NUMA segment with the correct pointer type.
-    if (mem->ginSegmentInfos[i].memType != MU_MEM_LOCATION_TYPE_DEVICE) return mcclInvalidArgument;
     for (int c = 0; c < MCCL_GIN_MAX_CONTEXTS; c++) {
-      mem->ginSegmentInfos[i].ginHostWins[c] = mem->ginHostWins[c];
-      mem->ginSegmentInfos[i].ginDevWins[c] = mem->ginDevWins[c];
+      // Single-segment fast-path handles are copied below.  Multi-segment
+      // windows keep their own per-segment registration handles.
+      if (mem->numGinSegments == 1) {
+        mem->ginSegmentInfos[i].ginHostWins[c] = mem->ginHostWins[c];
+        mem->ginSegmentInfos[i].ginDevWins[c] = mem->ginDevWins[c];
+      }
     }
   }
   return mcclSuccess;
 }
 
 static mcclResult_t symMemoryRegisterGin(struct mcclComm* comm, struct mcclDevrMemory* mem) {
-  MCCLCHECK(mcclGinConnectOnce(comm));
-  MCCLCHECK(mcclGinRegister(comm, mem->primaryAddr, mem->size, mem->ginHostWins, mem->ginDevWins));
-  MCCLCHECK(symMemoryRefreshGinSegmentWindows(mem));
+  mcclResult_t ret = mcclSuccess;
   struct mcclDevrState* devr = &comm->devrState;
+  if (mem->ginRegistered) return mcclSuccess;
+  if (!mcclDevrWinRegEnabled(mem->winFlags, mcclDevrRegisterGin)) return mcclSuccess;
+  MCCLCHECK(mcclGinConnectOnce(comm));
+  int registered = 0;
+  size_t offset = 0;
+  for (int segment = 0; segment < mem->numGinSegments; segment++) {
+    int ptrType = mem->ginSegmentInfos[segment].memType == MU_MEM_LOCATION_TYPE_HOST_NUMA
+        ? MCCL_PTR_HOST : MCCL_PTR_MUSA;
+    MCCLCHECKGOTO(mcclGinRegister(comm, (char*)mem->primaryAddr + offset,
+                                  mem->ginSegmentInfos[segment].segmentSize,
+                                  ptrType,
+                                  mem->ginSegmentInfos[segment].ginHostWins,
+                                  mem->ginSegmentInfos[segment].ginDevWins), ret, fail);
+    registered++;
+    offset += mem->ginSegmentInfos[segment].segmentSize;
+  }
+  if (mem->numGinSegments == 1) {
+    for (int c = 0; c < MCCL_GIN_MAX_CONTEXTS; c++) {
+      mem->ginHostWins[c] = mem->ginSegmentInfos[0].ginHostWins[c];
+      mem->ginDevWins[c] = mem->ginSegmentInfos[0].ginDevWins[c];
+    }
+  }
+  MCCLCHECK(symMemoryRefreshGinSegmentWindows(mem));
   for (int i = 0; i < devr->winSortedCount; i++) {
     struct mcclDevrWindow* win = devr->winSorted[i].win;
     if (win != nullptr && win->memory == mem) {
@@ -565,7 +812,26 @@ static mcclResult_t symMemoryRegisterGin(struct mcclComm* comm, struct mcclDevrM
       }
     }
   }
+  mem->ginRegistered = true;
   return mcclSuccess;
+fail:
+  for (int i = 0; i < registered; i++)
+    (void)mcclGinDeregister(comm, mem->ginSegmentInfos[i].ginHostWins);
+  mem->ginRegistered = false;
+  return ret;
+}
+
+static void symMemoryDeregisterGin(struct mcclComm* comm, struct mcclDevrMemory* mem) {
+  if (mem == nullptr || !mem->ginRegistered) return;
+  if (mem->ginSegmentInfos != nullptr && mem->numGinSegments > 0) {
+    for (int i = 0; i < mem->numGinSegments; i++)
+      (void)mcclGinDeregister(comm, mem->ginSegmentInfos[i].ginHostWins);
+  } else {
+    (void)mcclGinDeregister(comm, mem->ginHostWins);
+  }
+  memset(mem->ginHostWins, 0, sizeof(mem->ginHostWins));
+  memset(mem->ginDevWins, 0, sizeof(mem->ginDevWins));
+  mem->ginRegistered = false;
 }
 
 // On success we take caller's reference on memHandle.
@@ -573,7 +839,9 @@ static mcclResult_t symMemoryRegisterGin(struct mcclComm* comm, struct mcclDevrM
 // caller do a world barrier before returning to user.
 static mcclResult_t symMemoryObtain(
     struct mcclComm* comm, MUmemGenericAllocationHandle memHandle, void* memAddr, size_t size,
-    struct mcclDevrMemory** outMem
+    int winFlags, int numSegments, bool hasSysmemSegment, size_t deviceSegmentSize,
+    struct mcclDevrMemory** outMem, const size_t* discoveredSizes = nullptr,
+    const int* discoveredTypes = nullptr, bool singleAllocation = true
   ) {
   mcclResult_t ret = mcclSuccess;
   struct mcclDevrState* devr = &comm->devrState;
@@ -585,6 +853,13 @@ static mcclResult_t symMemoryObtain(
     // handle object each call (different value), so handle comparison alone is unreliable.
     if ((memAddr != nullptr && mem->primaryAddr == memAddr) ||
         mem->memHandle == memHandle) {
+      // A memory first obtained as GIN-only cannot later satisfy an LSA window
+      // without rebuilding its flat mapping.  Keep this boundary explicit.
+      if (mcclDevrWinRegEnabled(winFlags, mcclDevrRegisterLsa) &&
+          !mcclDevrWinRegEnabled(mem->winFlags, mcclDevrRegisterLsa))
+        return mcclInvalidUsage;
+      mem->singleAllocation = mem->singleAllocation && singleAllocation &&
+                              numSegments == 1 && !hasSysmemSegment;
       MUCHECKIGNORE(muMemRelease(memHandle));
       goto leave;
     }
@@ -597,31 +872,39 @@ static mcclResult_t symMemoryObtain(
   mem->memHandle = memHandle;
   mem->primaryAddr = memAddr;
   mem->size = size;
+  mem->winFlags = winFlags;
+  mem->singleAllocation = singleAllocation && numSegments == 1 && !hasSysmemSegment;
 
   // Grab offset in the big space.
   MCCLCHECKGOTO(mcclSpaceAlloc(&devr->bigSpace, devr->bigSize, size, devr->granularity, &bigOffset), ret, fail_mem);
   mem->bigOffset = bigOffset;
 
   // Map unicast addresses into flat VA space for lsa team.
-  MCCLCHECKGOTO(symMemoryMapLsaTeam(comm, memHandle, size, bigOffset), ret, fail_mem_space);
+  MCCLCHECKGOTO(symMemoryMapLsaTeam(comm, memHandle, size, bigOffset, winFlags), ret, fail_mem_space);
 
   // If our caller doesn't have a VA then we'll use the LSA mapping.
-  if (mem->primaryAddr == nullptr) {
+  if (mem->primaryAddr == nullptr && mcclDevrWinRegEnabled(winFlags, mcclDevrRegisterLsa)) {
     mem->primaryAddr = (char*)devr->lsaFlatBase + devr->lsaSelf*devr->bigSize + mem->bigOffset;
   }
 
   // TODO: Pass discovered segment count and sysmem presence from address-range probing.
-  MCCLCHECKGOTO(symMemoryInitSegmentMetadata(mem, 1, /*hasSysmemSegment=*/false), ret, fail_mem_space);
-
-  // Bind new memory with each existing team.
-  for (struct mcclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
-    MCCLCHECKGOTO(symBindTeamMemory(comm, t, mem), ret, fail_mem_space_teams);
+  if (discoveredSizes != nullptr && discoveredTypes != nullptr) {
+    MCCLCHECKGOTO(symMemoryInitDiscoveredSegmentMetadata(mem, numSegments,
+                                                         discoveredSizes, discoveredTypes), ret, fail_mem_space);
+  } else {
+    MCCLCHECKGOTO(symMemoryInitSegmentMetadata(mem, numSegments, hasSysmemSegment, deviceSegmentSize), ret, fail_mem_space);
   }
 
+  // GIN-only overlay memory has no LSA/multimem mapping to bind.
+  if (mcclDevrWinRegEnabled(winFlags, mcclDevrRegisterLsa)) {
+    for (struct mcclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
+      MCCLCHECKGOTO(symBindTeamMemory(comm, t, mem), ret, fail_mem_space_teams);
+    }
+  }
   if (devr->ginEnabled) {
     MCCLCHECKGOTO(symMemoryRegisterGin(comm, mem), ret, fail_mem_space_teams);
   }
-  if (symMemoryNeedsRmaProxy(comm)) {
+  if (symMemoryNeedsRmaProxy(comm) && mcclDevrWinRegEnabled(winFlags, mcclDevrRegisterRma)) {
     MCCLCHECKGOTO(symMemoryRegisterRma(comm, mem), ret, fail_mem_space_teams_rma);
   }
 
@@ -651,23 +934,32 @@ fail_mem:
   return ret;
 }
 
+static mcclResult_t symMemoryObtain(
+    struct mcclComm* comm, MUmemGenericAllocationHandle memHandle, void* memAddr, size_t size,
+    struct mcclDevrMemory** outMem) {
+  return symMemoryObtain(comm, memHandle, memAddr, size, 0, 1, false, size, outMem);
+}
+
 static void symMemoryDropRef(
     struct mcclComm* comm, struct mcclDevrMemory* mem
   ) {
   if (mem != nullptr && 0 == --mem->refCount) {
     struct mcclDevrState* devr = &comm->devrState;
     if (devr->ginEnabled) {
-      mcclGinDeregister(comm, mem->ginHostWins);
+      symMemoryDeregisterGin(comm, mem);
     }
-    if (symMemoryNeedsRmaProxy(comm)) {
+    if (symMemoryNeedsRmaProxy(comm) && mcclDevrWinRegEnabled(mem->winFlags, mcclDevrRegisterRma)) {
       mcclRmaProxyDeregister(comm, mem->rmaHostWins);
     }
-    for (struct mcclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
-      symUnbindTeamMemory(comm, t, mem);
+    if (mcclDevrWinRegEnabled(mem->winFlags, mcclDevrRegisterLsa)) {
+      for (struct mcclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next)
+        symUnbindTeamMemory(comm, t, mem);
     }
-    for (int r = 0; r < devr->lsaSize; r++) {
-      MUdeviceptr addr = reinterpret_cast<uintptr_t>((char*)devr->lsaFlatBase + r*devr->bigSize + mem->bigOffset);
-      MUCHECKIGNORE(muMemUnmap(addr, mem->size));
+    if (mcclDevrWinRegEnabled(mem->winFlags, mcclDevrRegisterLsa)) {
+      for (int r = 0; r < devr->lsaSize; r++) {
+        MUdeviceptr addr = reinterpret_cast<uintptr_t>((char*)devr->lsaFlatBase + r*devr->bigSize + mem->bigOffset);
+        MUCHECKIGNORE(muMemUnmap(addr, mem->size));
+      }
     }
     mcclSpaceFree(&devr->bigSpace, mem->bigOffset, mem->size);
     MUCHECKIGNORE(muMemRelease(mem->memHandle));
@@ -713,11 +1005,6 @@ static mcclResult_t symWindowUpdateGinSegments(
   size_t tableSize = numSegments * sizeof(struct mcclSegmentWindow);
   MCCLCHECKGOTO(mcclShadowPoolAlloc(&devr->shadows, tableSize, (void**)&segmentDev, (void**)&segmentHost, stream), ret, fail);
   for (int i = 0; i < numSegments; i++) {
-    // TODO: Populate mixed/HOST_NUMA segment tables once device-side dispatch supports them.
-    if (mem->ginSegmentInfos[i].memType != MU_MEM_LOCATION_TYPE_DEVICE) {
-      ret = mcclInvalidArgument;
-      goto fail_new_table;
-    }
     segmentHost[i].segmentSize = mem->ginSegmentInfos[i].segmentSize;
     segmentHost[i].memType = mem->ginSegmentInfos[i].memType;
     for (int c = 0; c < MCCL_GIN_MAX_CONTEXTS; c++) {
@@ -758,8 +1045,11 @@ static mcclResult_t symWindowCreate(
   win->memory = mem;
   win->size = userSize;
   win->bigOffset = mem->bigOffset + memOffset;
-  win->trackedMemAddr = mem->primaryAddr;
-  win->trackedMemSize = mem->size;
+  // The synthetic mixed/scanned VA is not represented by its first handle.
+  // Its per-segment GIN registrations have their own lifetime; do not publish
+  // a false (whole range, first allocation handle) into the memory manager.
+  win->trackedMemAddr = mem->singleAllocation ? mem->primaryAddr : nullptr;
+  win->trackedMemSize = mem->singleAllocation ? mem->size : 0;
   win->winFlags = winFlags;
   win->localRegHandle = localReg;
   win->ginOffset = memOffset;
@@ -777,17 +1067,25 @@ static mcclResult_t symWindowCreate(
   struct mcclWindow_vidmem* winDevHost;
   MCCLCHECK(mcclShadowPoolAlloc(&devr->shadows, &winDev, &winDevHost, stream));
   win->vidmem = winDev;
-  winDevHost->lsaFlatBase = (char*)devr->lsaFlatBase + win->bigOffset;
+  winDevHost->lsaFlatBase = mcclDevrWinRegEnabled(winFlags, mcclDevrRegisterLsa)
+      ? (char*)devr->lsaFlatBase + win->bigOffset : nullptr;
   winDevHost->mcOffset4K = win->bigOffset>>12;
   winDevHost->stride4G = devr->bigSize>>32;
   winDevHost->lsaRank = devr->lsaSelf;
   winDevHost->worldRank = comm->rank;
   winDevHost->winHost = (void*)win;
+  winDevHost->winFlags = winFlags;
+  winDevHost->localBase = (char*)win->userPtr;
   winDevHost->ginOffset4K = memOffset>>12;
   for (int i=0; i < MCCL_GIN_MAX_CONTEXTS; i++) {
     winDevHost->ginWins[i] = mem->ginDevWins[i];
   }
-  MCCLCHECK(symWindowUpdateGinSegments(comm, win, winDevHost, stream));
+  mcclResult_t segmentRet = symWindowUpdateGinSegments(comm, win, winDevHost, stream);
+  if (segmentRet != mcclSuccess) {
+    (void)mcclShadowPoolFree(&devr->shadows, winDev, stream);
+    free(win);
+    return segmentRet;
+  }
   MUSACHECK(musaMemcpyAsync(winDev, winDevHost, sizeof(struct mcclWindow_vidmem), musaMemcpyHostToDevice, stream));
 
   MCCLCHECK(symWindowTableInitOnce(comm, stream)); // ensure devr->windowTable exists
@@ -870,9 +1168,7 @@ fail_stream:
 fail:
   for (struct mcclDevrMemory* mem = devr->memHead; mem != nullptr && registeredMems > 0;
        mem = mem->next, registeredMems--) {
-    (void)mcclGinDeregister(comm, mem->ginHostWins);
-    memset(mem->ginHostWins, 0, sizeof(mem->ginHostWins));
-    memset(mem->ginDevWins, 0, sizeof(mem->ginDevWins));
+    symMemoryDeregisterGin(comm, mem);
     symMemoryFreeSegmentMetadata(mem);
   }
   devr->ginEnabled = false;
@@ -943,8 +1239,20 @@ mcclResult_t mcclDevrWindowRegisterInGroup(
   struct mcclDevrWindow* winHost = nullptr;
   musaStream_t stream = nullptr;
   void* localRegHandle = nullptr;
+  bool hostOverlay = false;
+  size_t deviceSegmentSize = 0;
+  size_t discoveredSizes[3] = {};
+  int discoveredTypes[3] = {};
+  int discoveredNumSegments = 0;
+  bool usingGranuleScan = false;
 
-  MCCLCHECKGOTO(mcclCommRegister(comm, userPtr, userSize, &localRegHandle), ret, fail);
+  // GIN-only windows are registered segment-by-segment by symMemoryRegisterGin.
+  // Registering the complete mixed VA through the generic local-registration
+  // cache would treat the device+host overlay as one allocation and reject it
+  // before segment discovery.
+  if (!(winFlags & MCCL_WIN_GIN_ONLY)) {
+    MCCLCHECKGOTO(mcclCommRegister(comm, userPtr, userSize, &localRegHandle), ret, fail);
+  }
 
   if (!comm->symmetricSupport) {
     // We just return the local registration handle directly in this case, as there's no reason to allocate the
@@ -954,28 +1262,74 @@ mcclResult_t mcclDevrWindowRegisterInGroup(
   }
   if (winFlags & MCCL_WIN_COLL_SYMMETRIC) {
     // Defer symmetric kernel init until at least one window with that flag exists.
-    MCCLCHECKGOTO(mcclSymkInitOnce(comm), ret, fail);
+    MCCLCHECKGOTO(mcclSymkInitOnce(comm), ret, fail_locReg);
   }
 
-  // Get underlying cumem handle:
-  MUCHECKGOTO(muMemGetAddressRange(&memAddr, &memSize, reinterpret_cast<MUdeviceptr>(userPtr)), ret, fail_locReg);
+  // Prefer the native range query.  Only GIN-only mixed windows use the
+  // compatibility scanner when the one-time capability probe rejected it.
+  if ((winFlags & MCCL_WIN_GIN_ONLY) && !comm->devrState.addressRangeSupported) {
+    usingGranuleScan = true;
+    MCCLCHECKGOTO(mcclDiscoverSegmentsByGranule(
+        comm, userPtr, userSize, comm->devrState.granularity,
+        discoveredSizes, discoveredTypes, 3, &discoveredNumSegments, &memHandle),
+        ret, fail_locReg);
+    memAddr = reinterpret_cast<MUdeviceptr>(userPtr);
+    memSize = userSize;
+    deviceSegmentSize = discoveredSizes[0];
+    for (int i = 0; i < discoveredNumSegments; i++)
+      hostOverlay = hostOverlay || discoveredTypes[i] == MU_MEM_LOCATION_TYPE_HOST_NUMA;
+  } else {
+    // Get the device VMM prefix.  In the explicit GIN-only compatibility path,
+    // a mapped Linux suffix is accepted as the HOST_NUMA segment.
+    MUCHECKGOTO(muMemGetAddressRange(&memAddr, &memSize, reinterpret_cast<MUdeviceptr>(userPtr)), ret, fail_locReg);
+  }
+  WARN("mixed-window range user=%p size=%zu base=%p range=%zu flags=0x%x", userPtr, userSize,
+       (void*)memAddr, memSize, winFlags);
+  if (!usingGranuleScan) deviceSegmentSize = memSize;
+  if ((winFlags & MCCL_WIN_GIN_ONLY) && !usingGranuleScan &&
+      userPtr == (void*)memAddr && userSize > memSize) {
+    // A suffix can contain host AND a second device allocation. Validate and
+    // discover it instead of labelling the entire suffix as host memory.
+    usingGranuleScan = true;
+    MCCLCHECKGOTO(mcclDiscoverSegmentsByGranule(
+        comm, userPtr, userSize, comm->devrState.granularity,
+        discoveredSizes, discoveredTypes, 3, &discoveredNumSegments, &memHandle),
+        ret, fail_locReg);
+    for (int i = 0; i < discoveredNumSegments; ++i)
+      hostOverlay = hostOverlay || discoveredTypes[i] == MU_MEM_LOCATION_TYPE_HOST_NUMA;
+    deviceSegmentSize = discoveredSizes[0];
+    memSize = userSize;
+  }
+  if (!hostOverlay && userSize > memSize) {
+    ret = mcclInvalidArgument;
+    goto fail_locReg;
+  }
   memOffset = reinterpret_cast<MUdeviceptr>(userPtr) - memAddr;
   if (memOffset%MCCL_WIN_REQUIRED_ALIGNMENT != 0) {
     WARN("Window address must be suitably aligned.");
     ret = mcclInvalidArgument;
-    goto fail;
+    goto fail_locReg;
   }
 
-  MUCHECKGOTO(muMemRetainAllocationHandle(&memHandle, reinterpret_cast<void*>(memAddr)), ret, fail_locReg);
+  if (!usingGranuleScan)
+    MUCHECKGOTO(muMemRetainAllocationHandle(&memHandle, reinterpret_cast<void*>(memAddr)), ret, fail_locReg);
+  WARN("mixed-window retained handle=%llu", (unsigned long long)memHandle);
 
   // Trade cumem handle for mcclDevrMemory*
-  MCCLCHECKGOTO(symMemoryObtain(comm, memHandle, (void*)memAddr, memSize, &mem), ret, fail_locReg_memHandle);
+  MCCLCHECKGOTO(symMemoryObtain(comm, memHandle, (void*)memAddr, memSize, winFlags,
+                                usingGranuleScan ? discoveredNumSegments : (hostOverlay ? 2 : 1),
+                                hostOverlay, deviceSegmentSize,
+                                &mem, usingGranuleScan ? discoveredSizes : nullptr,
+                                usingGranuleScan ? discoveredTypes : nullptr,
+                                !usingGranuleScan && !hostOverlay), ret, fail_locReg_memHandle);
+  WARN("mixed-window memory obtained mem=%p", (void*)mem);
   memHandle = 0x0; // symMemoryObtain took our reference
 
   // RMA setup may enable GIN after symMemoryObtain; keep registration and
   // deregistration paired for this memory before creating the window.
-  if (comm->devrState.ginEnabled && mem->ginHostWins[0] == nullptr) {
+  if (comm->devrState.ginEnabled && !mem->ginRegistered) {
     MCCLCHECKGOTO(symMemoryRegisterGin(comm, mem), ret, fail_locReg_memHandle_mem);
+    WARN("mixed-window gin registered segments=%d", mem->numGinSegments);
   }
 
   MUSACHECKGOTO(musaStreamCreateWithFlags(&stream, musaStreamNonBlocking), ret, fail_locReg_memHandle_mem);
@@ -984,6 +1338,7 @@ mcclResult_t mcclDevrWindowRegisterInGroup(
       comm, mem, memOffset, userPtr, userSize, winFlags, localRegHandle,
       outWinDev, &winHost, stream
     ), ret, fail_locReg_memHandle_mem_stream);
+  WARN("mixed-window device window created");
   mem = nullptr; // symWindowCreate took our reference
 
   MUSACHECKGOTO(musaStreamSynchronize(stream), ret, fail_locReg_memHandle_mem_stream_win);
@@ -1024,9 +1379,26 @@ static mcclResult_t deepCopyDevCommRequirements(
   MCCLCHECK(mcclCalloc(dst, 1));
   **dst = MCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
 
-  // Copy the entire struct now and update linked lists later. The source may
+  // Copy the entire struct now and clone linked lists below. The source may
   // be smaller than the current type if it came from an older header.
-  memcpy(*dst, src, src->size);
+  size_t copySize = mcclRequirementsUseLegacyDeviceLayout(src->size)
+    ? offsetof(mcclDevCommRequirements, worldGinBarrierCount) + sizeof(int) : src->size;
+  memcpy(*dst, src, copySize);
+  if (mcclRequirementsUseLegacyDeviceLayout(src->size)) {
+    (*dst)->ginVaSignalsRequired = false;
+    (*dst)->ginCustomStride = 0;
+  }
+  if (src->size == sizeof(mcclDevCommRequirementsCapabilitiesLegacy)) {
+    const auto* legacy = reinterpret_cast<const mcclDevCommRequirementsCapabilitiesLegacy*>(src);
+    (*dst)->ginStrongSignalsRequired = legacy->ginStrongSignalsRequired;
+    (*dst)->ginVaSignalsRequired = legacy->ginVASignalsRequired;
+    (*dst)->ginCustomStride = legacy->ginCustomStride;
+    (*dst)->cftCaps = legacy->ginCFTRequired ? MCCL_CFT : MCCL_CFT_NONE;
+  }
+
+  // Only owned nodes may be freed if a later allocation fails.
+  (*dst)->resourceRequirementsList = nullptr;
+  (*dst)->teamRequirementsList = nullptr;
 
   dstRes = &(*dst)->resourceRequirementsList;
   for (struct mcclDevResourceRequirements* rr = src->resourceRequirementsList; rr != nullptr; rr = rr->next) {
@@ -1089,7 +1461,7 @@ static bool mcclGinResourcesRequested(struct mcclDevCommRequirements const* reqs
 
 static bool mcclGinConnectionTypeIsValid(mcclGinConnectionType_t type) {
   return type == MCCL_GIN_CONNECTION_NONE || type == MCCL_GIN_CONNECTION_FULL ||
-         type == MCCL_GIN_CONNECTION_RAIL;
+         type == MCCL_GIN_CONNECTION_RAIL || type == MCCL_GIN_CONNECTION_CUSTOM_STRIDE;
 }
 
 static mcclResult_t validateNonNegativeRequirement(int value, const char* name) {
@@ -1113,6 +1485,14 @@ static mcclResult_t validateDevCommRequirements(
   MCCLCHECK(validateNonNegativeRequirement(reqs->ginCounterCount, "ginCounterCount"));
   MCCLCHECK(validateNonNegativeRequirement(reqs->ginQueueDepth, "ginQueueDepth"));
   MCCLCHECK(validateNonNegativeRequirement(reqs->worldGinBarrierCount, "worldGinBarrierCount"));
+  MCCLCHECK(validateNonNegativeRequirement(reqs->ginCustomStride, "ginCustomStride"));
+  MCCLCHECK(validateNonNegativeRequirement(reqs->cftBarrierCount, "cftBarrierCount"));
+  if (reqs->cftCaps != MCCL_CFT_NONE || reqs->cftBarrierCount != 0) {
+    WARN("CFT device resources are not supported on this platform");
+    return mcclInvalidUsage;
+  }
+  if (reqs->ginType != MCCL_GIN_TYPE_NONE && reqs->ginType != MCCL_GIN_TYPE_PROXY &&
+      reqs->ginType != MCCL_GIN_TYPE_GDAKI) return mcclInvalidUsage;
 
   if (!mcclGinConnectionTypeIsValid(reqs->ginConnectionType)) {
     WARN("Cannot create device communicator: ginConnectionType is invalid");
@@ -1138,8 +1518,12 @@ static void freeDevCommCreateTask(
 
 mcclResult_t mcclDevrCommCreateInternal(
     struct mcclComm* comm,
-    struct mcclDevCommRequirements const* reqs, struct mcclDevComm* outDevComm
+    struct mcclDevCommRequirements const* reqs, struct mcclDevComm* userDevComm
   ) {
+  // Build in the runtime layout, then copy exactly the caller's device ABI.
+  // Older headers built from the 2.32.3 development line share the version number but have a shorter reqs.
+  mcclDevComm currentDevComm{};
+  mcclDevComm* outDevComm = &currentDevComm;
   mcclResult_t ret = mcclSuccess;
   struct mcclDevrState* devr = &comm->devrState;
   struct mcclTeam world = mcclTeamWorld(comm);
@@ -1164,6 +1548,14 @@ mcclResult_t mcclDevrCommCreateInternal(
   if (reqs->ginForceEnable) requestedConnectionType = MCCL_GIN_CONNECTION_FULL;
 
   MCCLCHECK(validateDevCommRequirements(reqs));
+  if (reqs->ginType != MCCL_GIN_TYPE_NONE) {
+    mcclGinType_t available;
+    MCCLCHECK(getGlobalGinType(comm, &available));
+    if (available != reqs->ginType) {
+      WARN("Requested GIN backend %d is unavailable", int(reqs->ginType));
+      return mcclInvalidUsage;
+    }
+  }
 
   bool requestedGinResources = mcclGinResourcesRequested(reqs);
   if (requestedGinResources && requestedConnectionType == MCCL_GIN_CONNECTION_NONE) {
@@ -1180,6 +1572,17 @@ mcclResult_t mcclDevrCommCreateInternal(
       WARN("User requested GIN connection type MCCL_GIN_CONNECTION_FULL but the communicator supports only MCCL_GIN_CONNECTION_RAIL");
       return mcclInvalidArgument;
     }
+    if (requestedConnectionType == MCCL_GIN_CONNECTION_CUSTOM_STRIDE) {
+      int physicalStride = comm->globalGinSupport == MCCL_GIN_CONNECTION_RAIL
+          ? (devr->lsaSize > 0 ? devr->lsaSize : 1) : 1;
+      if (reqs->ginCustomStride <= 0 || reqs->ginCustomStride > comm->nRanks ||
+          comm->nRanks % reqs->ginCustomStride != 0 ||
+          reqs->ginCustomStride % physicalStride != 0) {
+        WARN("Invalid custom GIN stride %d (physical stride=%d, nRanks=%d)",
+             reqs->ginCustomStride, physicalStride, comm->nRanks);
+        return mcclInvalidArgument;
+      }
+    }
     if (comm->sharedRes->ginState.connected &&
         comm->sharedRes->ginState.ginConnectionType == MCCL_GIN_CONNECTION_RAIL &&
         requestedConnectionType == MCCL_GIN_CONNECTION_FULL) {
@@ -1188,8 +1591,15 @@ mcclResult_t mcclDevrCommCreateInternal(
     }
   }
 
-  if ((comm->nNodes > 1 && comm->globalGinSupport != MCCL_GIN_CONNECTION_NONE) ||
-      requestedConnectionType != MCCL_GIN_CONNECTION_NONE) {
+  if (requestedConnectionType == MCCL_GIN_CONNECTION_CUSTOM_STRIDE)
+    comm->sharedRes->ginState.requestedGinStride = reqs->ginCustomStride;
+  else if (requestedConnectionType == MCCL_GIN_CONNECTION_RAIL)
+    comm->sharedRes->ginState.requestedGinStride = devr->lsaSize;
+  else if (requestedConnectionType == MCCL_GIN_CONNECTION_FULL)
+    comm->sharedRes->ginState.requestedGinStride = 1;
+
+  // GIN_CONNECTION_NONE keeps LSA-only creation independent of NIC resources.
+  if (requestedConnectionType != MCCL_GIN_CONNECTION_NONE) {
     ginActivated = !devr->ginEnabled;
     devr->ginEnabled = true;
   }
@@ -1197,6 +1607,7 @@ mcclResult_t mcclDevrCommCreateInternal(
   if (ginActivated) {
     comm->sharedRes->ginState.queueDepth = reqs->ginQueueDepth;
     comm->sharedRes->ginState.trafficClass = reqs->ginTrafficClass;
+    comm->sharedRes->ginState.requestedContextCount = reqs->ginContextCount;
     MCCLCHECKGOTO(mcclGinConnectOnce(comm), ret, fail);
     // Register all preexisting memories with GIN. Update the windows later when
     // we have a stream.
@@ -1204,7 +1615,41 @@ mcclResult_t mcclDevrCommCreateInternal(
       MCCLCHECKGOTO(symMemoryRegisterGin(comm, mem), ret, fail);
     }
   }
-  if (devr->ginEnabled) nGinContexts = comm->sharedRes->ginState.ginCommCount;
+  if (requestedConnectionType != MCCL_GIN_CONNECTION_NONE) {
+    mcclGinRuntimeProperties ginCapabilities;
+    MCCLCHECKGOTO(mcclGinGetCommCapabilities(comm, &ginCapabilities), ret, fail);
+    mcclGinRequirements ginRequirements = {};
+    // GIN barriers use an explicit strong signal even when user kernels only
+    // request weak signals. Include that internal requirement in capability
+    // validation instead of relying on the public initializer default.
+    const bool ginBarrierStrongSignalsRequired =
+        reqs->barrierCount > 0 || reqs->railGinBarrierCount > 0 ||
+        reqs->worldGinBarrierCount > 0;
+    ginRequirements.strongSignalsRequired =
+        reqs->ginStrongSignalsRequired || ginBarrierStrongSignalsRequired;
+    ginRequirements.vaSignalsRequired = reqs->ginVASignalsRequired;
+    ginRequirements.customStride = mcclRequirementsUseLegacyDeviceLayout(reqs->size) ||
+      reqs->ginConnectionType == MCCL_GIN_CONNECTION_CUSTOM_STRIDE ? reqs->ginCustomStride : 0;
+    ginRequirements.cftRequired = reqs->cftCaps != MCCL_CFT_NONE;
+    ret = mcclGinValidateRequirements(&ginRequirements, &ginCapabilities);
+    if (ret != mcclSuccess) {
+      WARN("Cannot create device communicator: requested GIN capability is unsupported "
+           "(strong=%d required=%d, va=%d required=%d, cft=%d required=%d, "
+           "customStride=%d supported=%d stride=%d)",
+           ginCapabilities.supportsStrongSignals, ginRequirements.strongSignalsRequired,
+           ginCapabilities.supportsVASignals, reqs->ginVASignalsRequired,
+           ginCapabilities.supportsCFT, reqs->ginCFTRequired,
+           reqs->ginCustomStride, ginCapabilities.supportsCustomStride,
+           ginCapabilities.rankStride);
+      goto fail;
+    }
+  }
+  if (devr->ginEnabled) {
+    // Context pools are rounded independently from physical connections.
+    // Keep the logical context count here; connection metadata is published
+    // separately below.
+    nGinContexts = comm->sharedRes->ginState.ginContextCount;
+  }
 
   memset(outDevComm, 0, sizeof(*outDevComm));
   outDevComm->magic = MCCL_API_MAGIC;
@@ -1215,7 +1660,9 @@ mcclResult_t mcclDevrCommCreateInternal(
   outDevComm->lsaRank = devr->lsaSelf;
   outDevComm->lsaSize = devr->lsaSize;
   outDevComm->lsaSize_rcp32 = idivRcp32(devr->lsaSize);
+  outDevComm->ginStrongLegacySignals = reqs->ginStrongSignalsRequired;
   outDevComm->abortFlag = comm->abortFlagDev;
+  outDevComm->ucLeId = outDevComm->mcLeId = uint32_t(-1);
 
   MCCLCHECKGOTO(symTeamObtain(comm, lsa, /*multicast=*/reqs->lsaMultimem, &tmLsa), ret, fail);
   outDevComm->lsaMultimem.mcBasePtr = tmLsa->mcBasePtr;
@@ -1241,11 +1688,9 @@ mcclResult_t mcclDevrCommCreateInternal(
   railGinBarrierReq.next = resReqsHead;
   resReqsHead = &railGinBarrierReq;
 
-  mcclGinBarrierCreateRequirement(comm, world, reqs->worldGinBarrierCount, &outDevComm->worldGinBarrier, &worldGinBarrierReq);
+  mcclGinBarrierCreateRequirement(comm, world, std::max(reqs->barrierCount, reqs->worldGinBarrierCount), &outDevComm->worldGinBarrier, &worldGinBarrierReq);
   worldGinBarrierReq.next = resReqsHead;
   resReqsHead = &worldGinBarrierReq;
-  outDevComm->hybridLsaBarrier = outDevComm->lsaBarrier;
-  outDevComm->hybridRailGinBarrier = outDevComm->railGinBarrier;
 
   { struct mcclDevResourceRequirements* rr = resReqsHead;
     bufSizeTotal = 0;
@@ -1264,11 +1709,17 @@ mcclResult_t mcclDevrCommCreateInternal(
     bufSizeTotal= alignUp(bufSizeTotal, 128);
     ginSignalShadowsOffset = bufSizeTotal;
     bufSizeTotal += nGinContexts*ginSignalTotal*sizeof(uint64_t); // include signal shadows
+    // A counter-only communicator still needs a window that owns its pool
+    // allocation, including when an old-layout DevComm is copied by value.
+    if (bufSizeTotal == 0 && ginCounterTotal != 0) bufSizeTotal = sizeof(uint64_t);
     bufSizeTotal = alignUp(bufSizeTotal, devr->granularity);
   }
+  // Copy the handles after resource offsets and signal IDs have been assigned.
+  outDevComm->hybridLsaBarrier = outDevComm->lsaBarrier;
+  outDevComm->hybridRailGinBarrier = outDevComm->railGinBarrier;
+  outDevComm->hybridDenseGinBarrier = outDevComm->worldGinBarrier;
 
   MUSACHECKGOTO(musaStreamCreateWithFlags(&stream, musaStreamNonBlocking), ret, fail);
-
   if (ginActivated) {
     // Now update the GIN handles in all existing windows. Registration of memories happened above.
     for (int i=0; i < devr->winSortedCount; i++) {
@@ -1302,8 +1753,8 @@ mcclResult_t mcclDevrCommCreateInternal(
     memProp.location.id = comm->musaDev;
 
     MUCHECKGOTO(muMemCreate(&memHandle, bufSizeTotal, &memProp, 0), ret, fail_stream);
-
-    MCCLCHECKGOTO(symMemoryObtain(comm, memHandle, NULL, bufSizeTotal, &mem), ret, fail_stream_mem);
+    MCCLCHECKGOTO(symMemoryObtain(comm, memHandle, NULL, bufSizeTotal, 0,
+                                  1, false, bufSizeTotal, &mem), ret, fail_stream_mem);
     memHandle = 0x0; // Reference given to symMemoryObtain
 
     MCCLCHECKGOTO(symWindowCreate( // Requires world barrier afterward.
@@ -1319,13 +1770,20 @@ mcclResult_t mcclDevrCommCreateInternal(
 
     MUSACHECKGOTO(musaMemsetAsync(win->userPtr, 0, bufSizeTotal, stream), ret, fail_stream_mem_win);
   }
-
   if (devr->ginEnabled) {
     int nDevCommContexts = reqs->ginContextCount > 0 ? reqs->ginContextCount : nGinContexts;
+    const int ginConnections = comm->sharedRes->ginState.ginCommCount;
+    nDevCommContexts = ((nDevCommContexts + ginConnections - 1) / ginConnections) * ginConnections;
     nDevCommContexts = std::min(nDevCommContexts, nGinContexts);
-    outDevComm->ginConnectionCount = nGinContexts;
+    outDevComm->ginConnectionCount = ginConnections;
     outDevComm->ginContextCount = nDevCommContexts;
+    outDevComm->ginConnectionRank = comm->sharedRes->ginState.ginConnectionRank;
+    outDevComm->ginConnectionSize = comm->sharedRes->ginState.ginConnectionSize;
+    outDevComm->ginConnectionStride = comm->sharedRes->ginState.ginConnectionStride;
+    outDevComm->ginConnectionBase = comm->sharedRes->ginState.ginConnectionBase;
+    outDevComm->ginContextStride = comm->sharedRes->ginState.ginContextStride;
     outDevComm->ginIsRailed = comm->sharedRes->ginState.ginConnectionType == MCCL_GIN_CONNECTION_RAIL;
+    outDevComm->ginConnectionStride_rcp32 = idivRcp32(outDevComm->ginConnectionStride);
     outDevComm->ginSignalCount = ginSignalTotal;
     outDevComm->ginCounterCount = ginCounterTotal;
     MCCLCHECKGOTO(mcclGinAllocSignalsCounters(comm,
@@ -1333,11 +1791,11 @@ mcclResult_t mcclDevrCommCreateInternal(
       ginCounterTotal, &outDevComm->ginCounterBase
     ), ret, fail_stream_mem_win);
 
-    for (int ctx=0; ctx < nGinContexts; ctx++) {
-      uint8_t ginType = (uint8_t)comm->sharedRes->ginState.ginDevHandles[ctx]->netDeviceType;
-      outDevComm->ginTypes[ctx] = ginType;
-      outDevComm->ginNetDeviceTypes[ctx] = ginType;
-      outDevComm->ginHandles[ctx] = comm->sharedRes->ginState.ginDevHandles[ctx]->handle;
+    for (int connection=0;
+         connection < comm->sharedRes->ginState.ginCommCount; connection++) {
+      uint8_t ginType = (uint8_t)comm->sharedRes->ginState.ginDevHandles[connection]->netDeviceType;
+      outDevComm->ginNetDeviceTypes[connection] = ginType;
+      outDevComm->ginHandles[connection] = comm->sharedRes->ginState.ginDevHandles[connection]->handle;
     }
   }
 
@@ -1345,6 +1803,19 @@ mcclResult_t mcclDevrCommCreateInternal(
 
   MCCLCHECKGOTO(bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xbeef), ret, fail_stream_mem_win_signals);
   MUSACHECKGOTO(musaStreamDestroy(stream), ret, fail_stream_mem_win_signals);
+  if (win != nullptr) {
+    win->devCommGinSignalBase = outDevComm->ginSignalBase;
+    win->devCommGinSignalCount = outDevComm->ginSignalCount;
+    win->devCommGinCounterBase = outDevComm->ginCounterBase;
+    win->devCommGinCounterCount = outDevComm->ginCounterCount;
+  }
+  // Legacy headers have no useRuntimeVersion field. An environment hint must
+  // never change the layout expected by their already compiled device kernels.
+  if (mcclRequirementsUseLegacyDeviceLayout(reqs->size)) {
+    mcclDevCommCopyToLegacy(reinterpret_cast<mcclDevCommLegacy*>(userDevComm), *outDevComm);
+  } else {
+    *userDevComm = *outDevComm;
+  }
   return ret;
 
 fail_stream_mem_win_signals:
@@ -1355,7 +1826,7 @@ fail_stream_mem_win_signals:
     );
   }
 fail_stream_mem_win:
-  symWindowDestroy(comm, win->vidmem, stream);
+  if (win != nullptr) symWindowDestroy(comm, win->vidmem, stream);
   musaStreamSynchronize(stream);
 fail_stream_mem:
   if (memHandle != 0x0) { MUCHECKIGNORE(muMemRelease(memHandle)); }
@@ -1363,6 +1834,12 @@ fail_stream_mem:
 fail_stream:
   musaStreamDestroy(stream);
 fail:
+  if (ginActivated && !comm->sharedRes->ginState.connected) {
+    // GIN enablement is tentative until the connection exists. Roll it back so
+    // a caller may retry without GIN instead of dereferencing a partially
+    // connected context set.
+    devr->ginEnabled = false;
+  }
   return ret;
 }
 
@@ -1377,6 +1854,7 @@ mcclResult_t mcclCommWindowRegister(
   int saveDev;
   struct mcclDevrRegTask* task;
 
+  MCCLCHECK(mcclWindowCheckFlags(winFlags));
   MUSACHECK(musaGetDevice(&saveDev));
   MCCLCHECK(mcclGroupStartInternal());
 
@@ -1490,25 +1968,57 @@ mcclResult_t mcclCommQueryProperties(mcclComm_t comm, mcclCommProperties* props)
   struct mcclDevCommCompat* devCompat = nullptr;
   MCCLCHECK(getMcclVersionCompat(props->version, &devCompat));
 
-  props->rank = comm->rank;
-  props->nRanks = comm->nRanks;
-  props->musaDev = comm->musaDev;
-  props->nvmlDev = comm->mtmlDev;
-  props->deviceApiSupport = comm->symmetricSupport ? 1 : 0;
-  // Multimem is not exposed/implemented yet.
-  props->multimemSupport = comm->mtlsSupport && false;
-
-  props->hostRmaSupport = comm->symmetricSupport ? 1 : 0;
-  MCCLCHECK(getGlobalGinType(comm, &props->ginType));
-  MCCLCHECK(getGlobalRailedGinType(comm, &props->railedGinType));
-
-  // Prefer calling mcclDevrInitOnce directly instead of mcclTeam* functions
-  // because we can propagate initialization errors back to the caller.
+  const size_t callerSize = props->size;
+  if (mcclCommPropertiesLayoutVersion(callerSize, props->version) == MCCL_API_LAYOUT_INVALID)
+    return mcclInvalidUsage;
+  mcclCommProperties result = MCCL_COMM_PROPERTIES_INITIALIZER;
+  result.version = props->version;
+  result.rank = comm->rank; result.nRanks = comm->nRanks;
+  result.musaDev = comm->musaDev; result.nvmlDev = comm->mtmlDev;
+  result.deviceApiSupport = comm->symmetricSupport;
+  result.multimemSupport = false;
+  result.hostRmaSupport = comm->symmetricSupport;
+  MCCLCHECK(getGlobalGinType(comm, &result.ginType));
+  MCCLCHECK(getGlobalRailedGinType(comm, &result.railedGinType));
+  mcclGinRuntimeProperties capabilities;
+  MCCLCHECK(mcclGinGetCommCapabilities(comm, &capabilities));
+  mcclGinPopulateCommProperties(&capabilities, &result);
   MCCLCHECK(mcclDevrInitOnce(comm));
-  props->nLsaTeams = comm->devrState.nLsaTeams;
-
-  if (devCompat && devCompat->commPropertiesFilter) {
-    MCCLCHECK(devCompat->commPropertiesFilter(comm, props));
+  result.nLsaTeams = comm->devrState.nLsaTeams;
+  result.commHash = comm->commHash;
+  result.ginConnectionType = comm->globalGinSupport;
+  result.ginMinStride = comm->globalGinSupport == MCCL_GIN_CONNECTION_RAIL ? comm->devrState.lsaSize : 1;
+  if (result.ginType != MCCL_GIN_TYPE_NONE) result.ginSupport[result.ginType] = true;
+  if (result.railedGinType != MCCL_GIN_TYPE_NONE) result.ginSupport[result.railedGinType] = true;
+  result.devCommRuntimeVersionSize = sizeof(mcclDevComm);
+  result.size = callerSize;
+  if (devCompat && devCompat->commPropertiesFilter)
+    MCCLCHECK(devCompat->commPropertiesFilter(comm, &result));
+  if (callerSize == sizeof(mcclCommPropertiesLegacy) || callerSize == sizeof(mcclCommPropertiesCapabilitiesLegacy)) {
+    mcclCommPropertiesCapabilitiesLegacy old = {};
+    old.size = result.size;
+    old.magic = result.magic;
+    old.version = result.version;
+    old.rank = result.rank;
+    old.nRanks = result.nRanks;
+    old.musaDev = result.musaDev;
+    old.nvmlDev = result.nvmlDev;
+    old.deviceApiSupport = result.deviceApiSupport;
+    old.multimemSupport = result.multimemSupport;
+    old.ginType = result.ginType;
+    old.nLsaTeams = result.nLsaTeams;
+    old.hostRmaSupport = result.hostRmaSupport;
+    old.railedGinType = result.railedGinType;
+    old.ginSupportsStrongSignals = result.ginSupportsStrongSignals;
+    old.ginSupportsVASignals = result.ginSupportsVASignals;
+    old.ginSupportsCustomStride = result.ginSupportsCustomStride;
+    old.ginBackendVersion = result.ginBackendVersion;
+    old.ginRankStride = result.ginRankStride;
+    old.ginFlushesAllPutsOnAnySignal = result.ginFlushesAllPutsOnAnySignal;
+    old.ginSupportsCFT = result.ginSupportsCFT;
+    memcpy(props, &old, callerSize);
+  } else {
+    memcpy(props, &result, callerSize);
   }
   return mcclSuccess;
 }
@@ -1529,6 +2039,8 @@ mcclResult_t mcclGetLsaDevicePointer(mcclWindow_t window, size_t offset, int lsa
   if (winHost == nullptr || winHost->comm == nullptr) {
     return mcclInternalError;
   }
+  if (!mcclDevrWinRegEnabled(winHost->winFlags, mcclDevrRegisterLsa))
+    return mcclInvalidUsage;
   return mcclDevrGetLsaRankPtr(winHost->comm, winHost, offset, lsaRank, outPtr);
 }
 
@@ -1558,6 +2070,8 @@ mcclResult_t mcclGetPeerDevicePointer(mcclWindow_t window, size_t offset, int pe
   if (winHost == nullptr || winHost->comm == nullptr) {
     return mcclInternalError;
   }
+  if (!mcclDevrWinRegEnabled(winHost->winFlags, mcclDevrRegisterLsa))
+    return mcclInvalidUsage;
 
   if (peer < 0 || peer >= winHost->comm->nRanks) {
     return mcclInvalidArgument;
@@ -1589,6 +2103,8 @@ mcclResult_t mcclGetMultimemDevicePointer(mcclWindow_t window, size_t offset, mc
   if (winHost == nullptr || winHost->comm == nullptr) {
     return mcclInternalError;
   }
+  if (!mcclDevrWinRegEnabled(winHost->winFlags, mcclDevrRegisterLsa))
+    return mcclInvalidUsage;
 
   *outPtr = nullptr;
   return mcclSuccess;
@@ -1610,6 +2126,8 @@ mcclResult_t mcclGetLsaMultimemDevicePointer(mcclWindow_t window, size_t offset,
   if (winHost == nullptr || winHost->comm == nullptr) {
     return mcclInternalError;
   }
+  if (!mcclDevrWinRegEnabled(winHost->winFlags, mcclDevrRegisterLsa))
+    return mcclInvalidUsage;
 
   *outPtr = nullptr;
   return mcclSuccess;
@@ -1641,11 +2159,17 @@ mcclResult_t mcclDevCommCreate(
     WARN("Cannot create device communicator: mcclDevCommRequirements_t argument must be initialized via MCCL_DEV_COMM_REQUIREMENTS_INITIALIZER");
     return mcclInvalidUsage;
   }
-  if (reqs->size < offsetof(struct mcclDevCommRequirements, resourceRequirementsList) ||
-      reqs->size > sizeof(struct mcclDevCommRequirements)) {
-    WARN("Cannot create device communicator: mcclDevCommRequirements_t size is invalid");
+  if (mcclDevCommRequirementsLayoutVersion(reqs->size, reqs->version) == MCCL_API_LAYOUT_INVALID) {
+    WARN("Cannot create device communicator: unsupported requirements size/version");
     return mcclInvalidUsage;
   }
+  struct mcclDevCommCompat* compat = nullptr;
+  MCCLCHECK(getMcclVersionCompat(reqs->version, &compat));
+  const bool legacyCft = reqs->size == sizeof(mcclDevCommRequirementsCapabilitiesLegacy) &&
+    reinterpret_cast<const mcclDevCommRequirementsCapabilitiesLegacy*>(reqs)->ginCFTRequired;
+  const bool currentCft = reqs->size == sizeof(mcclDevCommRequirements) &&
+    (reqs->cftCaps != MCCL_CFT_NONE || reqs->cftBarrierCount != 0);
+  if (legacyCft || currentCft) return mcclInvalidUsage;
 
   mcclResult_t ret = mcclSuccess;
   int saveDev;
@@ -1687,14 +2211,20 @@ MCCL_API(mcclResult_t, mcclDevCommDestroy, mcclComm_t comm, mcclDevComm_t const*
 mcclResult_t mcclDevCommDestroy(
     struct mcclComm* comm, struct mcclDevComm const* devComm
   ) {
-  struct mcclDevrState* devr = &comm->devrState;
-  if (devr->ginEnabled) {
-    mcclGinFreeSignalsCounters(comm,
-      devComm->ginSignalBase, devComm->ginSignalCount,
-      devComm->ginCounterBase, devComm->ginCounterCount
-    );
-  }
+  MCCLCHECK(CommCheck(comm, __func__, "comm"));
+  MCCLCHECK(PtrCheck((void*)devComm, __func__, "devComm"));
+  if (devComm->magic != MCCL_API_MAGIC) return mcclInvalidUsage;
+  // resourceWindow is in the shared prefix of both device layouts. Resource
+  // ownership is recorded in the host window, so destruction never reads past
+  // an old application's object (which may also have been copied by value).
   if (devComm->resourceWindow != nullptr) {
+    mcclWindow_vidmem* window = nullptr;
+    MCCLCHECK(mcclShadowPoolToHost(&comm->devrState.shadows, devComm->resourceWindow, &window));
+    auto* owner = static_cast<mcclDevrWindow*>(window->winHost);
+    if (owner == nullptr || owner->comm != comm) return mcclInvalidArgument;
+    mcclGinFreeSignalsCounters(comm,
+      owner->devCommGinSignalBase, owner->devCommGinSignalCount,
+      owner->devCommGinCounterBase, owner->devCommGinCounterCount);
     MCCLCHECK(mcclCommWindowDeregister(comm, devComm->resourceWindow));
   }
   return mcclSuccess;
@@ -1706,6 +2236,8 @@ mcclResult_t mcclDevrGetLsaRankPtr(struct mcclComm* comm, struct mcclDevrWindow*
   if (winHost == nullptr || outPtr == nullptr) {
     return mcclInvalidArgument;
   }
+  if (!mcclDevrWinRegEnabled(winHost->winFlags, mcclDevrRegisterLsa))
+    return mcclInvalidUsage;
 
   struct mcclDevrState* devr = &comm->devrState;
 

@@ -88,6 +88,51 @@ namespace mccl {
 namespace utility {
 
 #if MCCL_CHECK_MUSACC
+// mp_32 must avoid noflush. MTCC selects scoped SYSTEM lowering on HS.
+static MCCL_DEVICE_INLINE void fenceReleaseSystem() {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 320
+  __threadfence_system_release();
+#else
+  __threadfence_system_noflush();
+#endif
+}
+
+// The legacy system fence must flush cached writes before publishing progress.
+static MCCL_DEVICE_INLINE void fenceReleaseSystemWithFlush() {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ == 320
+  __musa_fence_rel();
+#elif defined(__MUSA_ARCH__) && __MUSA_ARCH__ > 320
+  fenceReleaseSystem();
+#else
+  __threadfence_system();
+#endif
+}
+
+static MCCL_DEVICE_INLINE void fenceAcquireSystem() {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 320
+  __threadfence_system_wait();
+#else
+  __musa_fence_acq();
+#endif
+}
+
+// The scoped-system builtin identifies compilers that also expose the GPU wrappers.
+static MCCL_DEVICE_INLINE void fenceReleaseGpu() {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && __has_builtin(__musa_fence_rel_sys)
+  __threadfence_release();
+#else
+  __musa_fence_rel();
+#endif
+}
+
+static MCCL_DEVICE_INLINE void fenceAcquireGpu() {
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 310 && __has_builtin(__musa_fence_acq_sys)
+  __threadfence_wait();
+#else
+  __musa_fence_acq();
+#endif
+}
+
 // musa/atomic is included so device code can poll the abort flag cheaply.
 static MCCL_DEVICE_INLINE bool testAbort(uint32_t* abortFlag, uint32_t& steps) {
   const uint32_t maxSteps = 10000;
@@ -315,7 +360,8 @@ MCCL_DEVICE_INLINE uint64_t idivRcp64_upto64(int x) {
 
 #if MCCL_CHECK_MUSACC
 MCCL_DEVICE_INLINE uint32_t idivRcp32_upto64(int x) {
-  return idivRcp64_upto64(x)>>32;
+  // Match the exact 32-bit result without the MUSA device-local 64-bit table.
+  return idivRcp32(uint32_t(x == 0 ? 1 : x));
 }
 #endif
 
@@ -434,6 +480,9 @@ template<typename H, typename ...T>
 struct Present<H, T...> {
   H h;
   Present<T...> t;
+
+  MCCL_HOST_DEVICE_INLINE Present(H h, Present<T...> t): h(static_cast<H>(h)), t(t) {}
+  MCCL_HOST_DEVICE_INLINE Present(Present const& that): h(static_cast<H>(that.h)), t(that.t) {}
 
   MCCL_HOST_DEVICE_INLINE H get(IntSeq<0>) {
     return static_cast<H>(h);

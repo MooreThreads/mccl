@@ -66,9 +66,9 @@ target_sources(mccl PRIVATE ${LIBSRCFILES})
 # Include directories
 target_include_directories(mccl PUBLIC
     ${CMAKE_BINARY_DIR}/include
-    ${CMAKE_BINARY_DIR}/../src/device
-    ${CMAKE_BINARY_DIR}/../src/include
-    ${CMAKE_BINARY_DIR}/../src/include/plugin
+    ${CMAKE_SOURCE_DIR}/src/device
+    ${CMAKE_SOURCE_DIR}/src/include
+    ${CMAKE_SOURCE_DIR}/src/include/plugin
     ${MUSAToolkit_INCLUDE_DIRS}
     ${DOCA_HOME}/include
     ${MUSAToolkit_INCLUDE_DIRS}/cccl
@@ -104,10 +104,12 @@ foreach(HEADER_FILE ${SRC_PLUGIN_HEADERS})
     list(APPEND PLUGIN_HEADERS ${CMAKE_BINARY_DIR}/${HEADER_FILE})
 endforeach()
 
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/include/mccl_common.h ${CMAKE_BINARY_DIR}/include/mccl_common.h COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/include/mccl_device.h ${CMAKE_BINARY_DIR}/include/mccl_device.h COPYONLY)
 
 add_custom_target(mccl_header DEPENDS
     ${CMAKE_BINARY_DIR}/include/mccl.h
+    ${CMAKE_BINARY_DIR}/include/mccl_common.h
     ${CMAKE_BINARY_DIR}/include/mccl_device.h
     ${DEVICE_HEADERS}
     ${PLUGIN_HEADERS}
@@ -196,9 +198,9 @@ add_library(mccl_static STATIC ${LIBSRCFILES})
 # Include directories
 target_include_directories(mccl_static PUBLIC
     ${CMAKE_BINARY_DIR}/include
-    ${CMAKE_BINARY_DIR}/../src/device
-    ${CMAKE_BINARY_DIR}/../src/include
-    ${CMAKE_BINARY_DIR}/../src/include/plugin
+    ${CMAKE_SOURCE_DIR}/src/device
+    ${CMAKE_SOURCE_DIR}/src/include
+    ${CMAKE_SOURCE_DIR}/src/include/plugin
     ${MUSAToolkit_INCLUDE_DIRS}
     ${DOCA_HOME}/include
     ${MUSAToolkit_INCLUDE_DIRS}/cccl

@@ -13,6 +13,7 @@
 #include "enqueue.h"
 #include "argcheck.h"
 #include "coll_net.h"
+#include "collconfig.h"
 #include "gdrwrap.h"
 #include "bootstrap.h"
 #include "channel.h"
@@ -24,12 +25,19 @@
 #include "mttx.h"
 #include "scheduler.h"
 #include "rma/rma.h"
+#include "usdt.h"
+#include "auto_tuning.h"
 
 #include <cstring> // std::memcpy
 #include <cinttypes> // PRIx64
 #include <cassert>
 
 MCCL_PARAM(L1SharedMemoryCarveout, "L1_SHARED_MEMORY_CARVEOUT", 0);
+int64_t mcclParamMinCTAs();
+int64_t mcclParamMaxCTAs();
+int64_t mcclParamMtlsChannels();
+int64_t mcclParamCGAClusterSize();
+int64_t mcclParamCtaPolicy();
 
 // Returns maximum kernel stack size of all MUSA kernels
 mcclResult_t mcclInitKernelsForDevice(int musaArch, int maxSharedMem, size_t* maxStackSize) {
@@ -73,8 +81,9 @@ mcclResult_t mcclInitKernelsForDevice(int musaArch, int maxSharedMem, size_t* ma
       if (mcclMaxSharedMem != 0) {
         int sharedMemSize = mcclMaxSharedMem;
         if (sharedMemSize > (maxSharedMem-attr.sharedSizeBytes)) {
-          WARN("musaArch %d mcclMaxSharedMem %d exceeds device/fn maxSharedMem %zu",
-               musaArch, sharedMemSize, maxSharedMem-attr.sharedSizeBytes);
+          MCCL_ERROR_EVENT(MCCL_DOMAIN_MUSA_RUNTIME,
+                           "kernel shared memory limit exceeded arch=%d kernel=%d symmetric=%d requested=%d available=%zu",
+                           musaArch, k, sym, sharedMemSize, maxSharedMem-attr.sharedSizeBytes);
           return mcclSystemError;
         }
         MUSACHECKGOTO(musaFuncSetAttribute(fn,
@@ -262,7 +271,7 @@ static void finishPlan(struct mcclComm* comm, struct mcclKernelPlan* plan) {
   }
 }
 
-// FIX-ME: Due to buffer register is not supported during graph capture. We should disable `GRAPH_REGISTER` now.
+// FIX-ME (SW-76864): Due to buffer register is not supported during graph capture. We should disable `GRAPH_REGISTER` now.
 MCCL_PARAM(GraphRegister, "GRAPH_REGISTER", 0);
 
 static mcclResult_t getCollNetSupport(struct mcclComm* comm, struct mcclTaskColl* task, int* collNetSupport);
@@ -365,9 +374,8 @@ mcclResult_t mcclPrepareTasks(struct mcclComm* comm, bool* algoNeedConnect, bool
   int fnOpTyIndices[mcclNumFuncs*mcclNumDevRedOps*mcclNumTypes];
   int fnOpTyCount = 0;
 
-  if (comm->symmetricSupport) {
-    MCCLCHECK(mcclMakeSymmetricTaskList(comm, task, &planner->collSymTaskQueue, &task));
-  }
+  // The classifier also rejects required paths on unsupported communicators.
+  MCCLCHECK(mcclMakeSymmetricTaskList(comm, task, &planner->collSymTaskQueue, &task));
 
   // Walk the size sorted tasks, binning them by (fn,op,ty).
   while (task != nullptr) {
@@ -393,12 +401,14 @@ mcclResult_t mcclPrepareTasks(struct mcclComm* comm, bool* algoNeedConnect, bool
     // Crudely estimate number of tasks per channel. This is using the wrong number
     // of channels for MTLS algos, but knowing the algo requires having this value,
     // so either be crude our iterate until fixed point, we chose the former.
-    int nTasksPerChannel = divUp(comm->planner.nTasksColl, comm->nChannels);
+    const int baseChannels = comm->autoCollChannelTarget > 0 ? comm->collChannels : comm->nChannels;
+    int nTasksPerChannel = divUp(comm->planner.nTasksColl, baseChannels);
     do {
       struct mcclTaskColl* aggEnd = aggBeg->next;
       struct mcclTaskColl agg = *aggBeg;
       // We aggregate operations that are within 4X size of each other.
-      while (aggEnd != nullptr && aggEnd->trafficBytes < 4*aggBeg->trafficBytes) {
+      while (!aggBeg->aggIsolate && aggEnd != nullptr && !aggEnd->aggIsolate &&
+             aggEnd->trafficBytes < 4*aggBeg->trafficBytes) {
         agg.count += aggEnd->count;
         agg.trafficBytes += aggEnd->trafficBytes;
         aggEnd = aggEnd->next;
@@ -532,14 +542,25 @@ static mcclResult_t scheduleCollTasksToPlan(
   int nPlanColls = 0;
   size_t trafficBytes[2*2] = {0, 0, 0, 0}; // [collnet][mtls]
   int nChannels[2*2] = {0, 0, 0, 0}; // [collnet][mtls]
-  int const nMaxChannels[2*2] = {comm->nChannels, comm->mtlsChannels, // [collnet][mtls]
-                                 comm->nChannels, std::min(comm->nChannels, comm->mtlsChannels)};
+  const int baseChannels = comm->autoCollChannelTarget > 0 ? comm->collChannels : comm->nChannels;
+  int nMaxChannels[2*2] = {baseChannels, comm->mtlsChannels, // [collnet][mtls]
+                                 baseChannels, std::min(baseChannels, comm->mtlsChannels)};
+  auto* firstTask = mcclIntruQueueHead(&planner->collTaskQueue);
+  // A configured collective gets its own plan, so its channel cap cannot spill
+  // into another call in this group (or be exceeded by aggregate scheduling).
+  if (firstTask && firstTask->aggIsolate) {
+    for (int k = 0; k < 4; ++k) {
+      if (comm->autoCollChannelTarget > 0 && k % 2 == 0) nMaxChannels[k] = comm->nChannels;
+      nMaxChannels[k] = std::min(nMaxChannels[k], int(firstTask->nMaxChannels));
+    }
+  }
   constexpr size_t MinTrafficPerChannel = 16 << 10; // 16K traffic as minimal
   do {
     size_t workBytes = 0;
     struct mcclTaskColl* task = mcclIntruQueueHead(&planner->collTaskQueue);
     struct mcclWorkList* workNode = mcclIntruQueueHead(&planner->collWorkQueue);
     while (task != nullptr) {
+      if (nPlanColls && (firstTask->aggIsolate || task->aggIsolate)) break;
       if (planner->funcId == -1) planner->funcId = task->devFuncId;
       int nBatches = divUp(nPlanColls, 4); // Rough guess: 4 colls per batch.
       if (task->devFuncId != planner->funcId) goto plan_full;
@@ -548,6 +569,8 @@ static mcclResult_t scheduleCollTasksToPlan(
       nPlanColls += 1;
       workBytes += workNode->size;
       int kind = 2*task->isCollnet + task->isMtls;
+      if (comm->autoCollChannelTarget > 0 && !task->isMtls && !firstTask->aggIsolate)
+        nMaxChannels[kind] = std::min(comm->nChannels, std::max(nMaxChannels[kind], int(task->nMaxChannels)));
       trafficBytes[kind] += std::max(MinTrafficPerChannel, task->trafficBytes);
       nChannels[kind] += task->nMaxChannels;
       nChannels[kind] = std::min(nChannels[kind], nMaxChannels[kind]);
@@ -565,6 +588,9 @@ static mcclResult_t scheduleCollTasksToPlan(
     struct mcclTaskColl* task = mcclIntruQueueHead(&planner->collTaskQueue);
     struct mcclWorkList* workNode = mcclIntruQueueHead(&planner->collWorkQueue);
     struct mcclDevWorkColl* devWork = (struct mcclDevWorkColl*)(workNode+1);
+    plan->cgaClusterSize = task->collConfig.cgaClusterSize;
+    if (task->collConfig.launchCompletionEvent)
+      plan->launchCompletionEvent = task->collConfig.launchCompletionEvent;
     size_t elementSize = mcclTypeSize(task->datatype);
 
     int kind = 2*task->isCollnet + task->isMtls;
@@ -753,6 +779,10 @@ static mcclResult_t scheduleCollTasksToPlan(
     }
 
     plan->channelMask |= (2ull<<devWork->channelHi) - (1ull<<devWork->channelLo);
+    if (task->collConfig.size)
+      INFO(MCCL_TUNING, "CollConfig scheduled %s channels=%u range=%u..%u cga=%d",
+           mcclFuncToString(task->func), unsigned(devWork->channelHi-devWork->channelLo+1),
+           unsigned(devWork->channelLo), unsigned(devWork->channelHi), plan->cgaClusterSize);
     plan->threadPerBlock = std::max(plan->threadPerBlock, task->nWarps*WARP_SIZE);
     if (!plan->kernelSpecialized) {
       plan->kernelFn = mcclDevKernelForFunc[task->devFuncId];
@@ -803,13 +833,36 @@ static mcclResult_t scheduleCollTasksToPlan(
 MCCL_PARAM(P2pLLThreshold, "P2P_LL_THRESHOLD", 2048);
 MCCL_PARAM(ChunkSize, "CHUNK_SIZE", 0);
 
+static bool isMp31LocalP2p20MiB(const mcclComm* comm) {
+  return comm->nNodes == 1 && comm->nRanks == 8 &&
+      (comm->intraRanks == comm->nRanks || (!comm->directMode && comm->isAllDirectP2p)) &&
+      comm->sharedRes->owner == comm && comm->minCompCap == 31 && comm->maxCompCap == 31 &&
+      comm->isAllMtlink && comm->buffSizes[MCCL_PROTO_SIMPLE] == (20 << 20) &&
+      comm->p2pChunkSize == (20 << 20) / MCCL_STEPS;
+}
+
 // Dense mcclAlltoAll workloads choose a per-peer split count from the
 // communicator topology by default. Do not apply this to grouped mcclSend/
 // mcclRecv: those queues are rank-local and can diverge across ranks, so
 // changing the split count independently can leave peers waiting on slices the
 // other side never posts.
-static constexpr int kDenseAlltoallP2pNChannelsPerPeer = -1;
-static constexpr size_t kDenseAlltoallP2p1ChMinBytes = 0;
+
+// Tuned dense-AllToAll policy. Defaults are validated on mp32 8-rank MTLink;
+// the environment overrides remain available for A/B and platform bring-up.
+MCCL_PARAM(P2pAlltoallPeerThreshold, "P2P_ALLTOALL_PEER_THRESHOLD", 2 << 20);
+MCCL_PARAM(P2pAlltoallMidPeerThreshold, "P2P_ALLTOALL_MID_PEER_THRESHOLD", 4 << 20);
+MCCL_PARAM(P2pAlltoallSmallChannels, "P2P_ALLTOALL_SMALL_CHANNELS", 4);
+MCCL_PARAM(P2pAlltoallLargeChannels, "P2P_ALLTOALL_LARGE_CHANNELS", 4);
+MCCL_PARAM(P2pAlltoallSendPercent, "P2P_ALLTOALL_SEND_PERCENT", 45);
+MCCL_PARAM(P2pAlltoallSendPercentSmall, "P2P_ALLTOALL_SEND_PERCENT_SMALL", 55);
+MCCL_PARAM(P2pAlltoallSendPercentMid, "P2P_ALLTOALL_SEND_PERCENT_MID", 50);
+MCCL_PARAM(P2pAlltoallSendPercentSmallMaxPeer, "P2P_ALLTOALL_SEND_PERCENT_SMALL_MAX_PEER", 8 << 20);
+MCCL_PARAM(P2pAlltoallSendPercentMidMaxPeer, "P2P_ALLTOALL_SEND_PERCENT_MID_MAX_PEER", 32 << 20);
+MCCL_PARAM(P2pAlltoallAdaptiveChunk, "P2P_ALLTOALL_ADAPTIVE_CHUNK", 1);
+
+// Defined below with the other dense-P2P helpers; addP2pToPlan uses the same
+// guard so tuned work fields are only emitted for the validated platform.
+static bool isMp32LocalP2p(struct mcclComm* comm);
 
 // Put p2p op in plan assuming there is sizeof(mcclDevWorkBatch) in batch budget
 // and sizeof(mcclDevWorkP2p) in work budget. "sendRank" and "recvRank" must
@@ -831,11 +884,17 @@ static mcclResult_t addP2pToPlan(
   ssize_t bytes[2] = {recvBytes, sendBytes};
   bool protoLL[2] = {!selfSend, !selfSend};
   bool network[2] = {false, false};
+  bool netShared[2] = {false, false};
   bool proxySameProcess[2] = {true, true};
   void** handles[2] = {NULL, NULL};
   uint8_t base = mcclP2pChannelBaseForRound(comm, p2pRound);
   struct mcclProxyOp proxyOps[2] = {};
   int nProxyOps = selfSend ? 0 : 2;
+  // A P2P round carries one peer direction, so use that peer's byte count for
+  // step/warp selection rather than the whole collective size.
+  size_t p2pPeerBytes = sendBytes > recvBytes ? sendBytes : recvBytes;
+  bool p2pAlltoall = (p2pTasks[0] != nullptr && p2pTasks[0]->collAPI == mcclFuncAlltoAll) ||
+                     (p2pTasks[1] != nullptr && p2pTasks[1]->collAPI == mcclFuncAlltoAll);
   if (!selfSend) {
     for (int part=0; part < nChannelsMax; part++) {
       int channelId = mcclP2pChannelForPart(comm->p2pnChannels, base, part);
@@ -846,6 +905,9 @@ static mcclResult_t addP2pToPlan(
                                          : &channelPeers[peerRank]->recv[connIndex];
         protoLL[dir] &= conn->conn.buffs[MCCL_PROTO_LL] != nullptr;
         network[dir] |= conn->transportComm == (dir ? &netTransport.send : &netTransport.recv);
+        // Use the state cached on the selected connector. The environment
+        // variable may change after this connection was created.
+        netShared[dir] |= network[dir] && conn->conn.shared;
         proxySameProcess[dir] &= conn->proxyConn.sameProcess;
       }
     }
@@ -862,28 +924,63 @@ static mcclResult_t addP2pToPlan(
   int chunkDataSize_u32fp8[2];
   bool netRegistered[2] = {false, false};
   bool ipcRegistered[2] = {false, false};
+  int sliceSteps[2] = {1, 1};
+  int chunkSteps[2] = {1, 1};
+  static_assert(mcclTuning::SendRecvCoalescedSteps == mcclP2pCoalescedSteps,
+                "Host and device P2P coalescing must agree");
 
   for (int dir=0; dir < 2; dir++) { // 0=recv, 1=send
     if (bytes[dir] != -1) protoLL[dir] &= bytes[dir] <= thresholdLL;
     protocol[dir] = protoLL[dir] ? MCCL_PROTO_LL : MCCL_PROTO_SIMPLE;
 
-    stepSize[dir] = comm->buffSizes[protocol[dir]]/MCCL_STEPS;
-    if (protocol[dir] == MCCL_PROTO_SIMPLE) stepSize[dir] = comm->p2pChunkSize;
-    chunkSize[dir] = stepSize[dir];
-    if (paramChunkSize != 0) {
-      chunkSize[dir] = paramChunkSize;
-    } else if (network[dir]) {
-      // Tune chunk size for the network
-      if (protocol[dir] == MCCL_PROTO_SIMPLE && bytes[dir] < stepSize[dir]) chunkSize[dir] /= 4;
-      else if (bytes[dir] < 8*stepSize[dir]) chunkSize[dir] /= 2;
-
-    }
-    // Cap at one SIMPLE step: p2pChunkSize is already <= buffSizes[SIMPLE]/MCCL_STEPS (see computeBuffSizes).
-    // Adaptive tables / MCCL_CHUNK_SIZE may exceed it; device ring uses one slot per step.
-    if (network[dir] && protocol[dir] == MCCL_PROTO_SIMPLE) {
-      chunkSize[dir] = std::min<int>(chunkSize[dir], (int)stepSize[dir]);
+    const bool simple = protocol[dir] == MCCL_PROTO_SIMPLE;
+    mcclTuning::Api api = mcclTuning::Api::Generic;
+    if (p2pTasks[dir] != nullptr) {
+      if (p2pTasks[dir]->collAPI == mcclFuncGather) api = mcclTuning::Api::Gather;
+      else if (p2pTasks[dir]->collAPI == mcclFuncScatter) api = mcclTuning::Api::Scatter;
+      else if (p2pTasks[dir]->collAPI == mcclFuncAlltoAll) api = mcclTuning::Api::AllToAll;
     }
 
+    // The dedicated AllToAll chunk is valid only for SIMPLE, dense (<=4
+    // parts/peer) plans that fit the communicator's 32 P2P channels.
+    bool largeAlltoall = protocol[dir] == MCCL_PROTO_SIMPLE &&
+        comm->p2pAlltoallChunkSize > 0 && nChannelsMax <= 4 &&
+        bytes[dir] >= mcclParamP2pAlltoallPeerThreshold() && p2pTasks[dir] != nullptr &&
+        p2pTasks[dir]->collAPI == mcclFuncAlltoAll;
+    int physicalStep = simple ? comm->p2pChunkSize : comm->buffSizes[protocol[dir]]/MCCL_STEPS;
+    int64_t requestedChunk = paramChunkSize;
+    if (largeAlltoall) {
+      physicalStep = comm->p2pAlltoallBufferSize / MCCL_STEPS;
+      int alltoallStep = comm->p2pAlltoallChunkSize;
+      // Smaller peers do not have enough bytes to amortize an 8 MiB step;
+      // shrink the pipeline depth while keeping one-step messages aligned.
+      if (mcclParamP2pAlltoallAdaptiveChunk() && p2pPeerBytes > (8 << 20)) {
+        if (p2pPeerBytes <= (16 << 20)) alltoallStep = std::min(alltoallStep, 2 << 20);
+        else if (p2pPeerBytes <= (64 << 20)) alltoallStep = std::min(alltoallStep, 4 << 20);
+      }
+      if (bytes[dir] < mcclParamP2pAlltoallMidPeerThreshold()) {
+        alltoallStep = std::min(alltoallStep, 4 << 20);
+      }
+      requestedChunk = alltoallStep;
+    }
+    const mcclTuning::Chunk policy = mcclTuning::p2pChunk(
+        {comm->nNodes, comm->nRanks, comm->maxNetBw}, api, simple, network[dir],
+        comm->autoTuningP2p, bytes[dir], physicalStep, requestedChunk, MCCL_STEPS,
+        p2pTasks[dir] ? p2pTasks[dir]->tuningBytes : 0);
+    stepSize[dir] = policy.step;
+    chunkSize[dir] = policy.bytes;
+    if (chunkSize[dir] <= 0 || stepSize[dir] < 8) {
+      WARN("Invalid P2P tuning chunk %d step %d", chunkSize[dir], stepSize[dir]);
+      ret = mcclInvalidArgument;
+      goto cleanup;
+    }
+    TRACE(MCCL_TUNING, "P2P %s dir %d bytes %ld step %d chunk %d physical %d",
+          policy.rule, dir, (long)bytes[dir], stepSize[dir], chunkSize[dir], physicalStep);
+
+    // A ring slot is one step; never let the outer chunk exceed it.
+    if (largeAlltoall) {
+      chunkSize[dir] = std::min(chunkSize[dir], stepSize[dir]);
+    }
     chunkDataSize[dir] = chunkSize[dir];
     if (protocol[dir] == MCCL_PROTO_LL) chunkDataSize[dir] /= 2;
     chunkDataSize_u32fp8[dir] = u32fp8Encode(chunkDataSize[dir]);
@@ -927,6 +1024,28 @@ static mcclResult_t addP2pToPlan(
       ipcRegistered[dir] = regFlag ? true : false;
     }
 
+    // Registration and transport capabilities belong here; size/topology
+    // selection belongs to the host-only policy. Shared allocators do not
+    // provide the adjacent dedicated slots required by the coalesced kernel.
+    const bool pureSendRecv = p2pTasks[dir] &&
+        (p2pTasks[dir]->collAPI == mcclFuncSend || p2pTasks[dir]->collAPI == mcclFuncRecv);
+    const bool eligible = simple && pureSendRecv && !netRegistered[dir] && !ipcRegistered[dir] &&
+        !netShared[dir];
+    const mcclTuning::P2pGeometry geometry = mcclTuning::p2pSendRecvGeometry(
+        {comm->nNodes, comm->nRanks, comm->maxNetBw}, comm->musaArch,
+        comm->minCompCap, comm->maxCompCap, comm->p2pChunkSizeExplicit, eligible,
+        bytes[dir], comm->buffSizes[MCCL_PROTO_SIMPLE], MCCL_STEPS, stepSize[dir], chunkSize[dir]);
+    sliceSteps[dir] = geometry.sliceSteps;
+    chunkSteps[dir] = geometry.chunkSteps;
+    if (geometry.sliceSteps > 1) {
+      chunkSize[dir] = geometry.bytes;
+      chunkDataSize_u32fp8[dir] = u32fp8Encode(chunkSize[dir]);
+      chunkDataSize[dir] = u32fp8Decode(chunkDataSize_u32fp8[dir]);
+      TRACE(MCCL_TUNING, "P2P %s dir %d physical %d chunk %d sliceSteps %d chunkSteps %d bytes %ld",
+            geometry.rule, dir, stepSize[dir], chunkDataSize[dir],
+            geometry.sliceSteps, geometry.chunkSteps, (long)bytes[dir]);
+    }
+
     if (bytes[dir] == -1) nChannels[dir] = 0;
     else if (bytes[dir] == 0) nChannels[dir] = 1;
     else {
@@ -938,7 +1057,24 @@ static mcclResult_t addP2pToPlan(
         nChannels[dir] *= 2;
         partSize = divUp(bytes[dir], nChannels[dir]);
       }
+      if (p2pTasks[dir] && (p2pTasks[dir]->collAPI == mcclFuncSend ||
+                            p2pTasks[dir]->collAPI == mcclFuncRecv) &&
+          protocol[dir] == MCCL_PROTO_SIMPLE && !network[dir] && paramChunkSize == 0 &&
+          isMp31LocalP2p20MiB(comm)) {
+        nChannels[dir] = mcclTuning::sendRecvWorkChannels(nChannels[dir], nChannelsMax, bytes[dir]);
+      }
     }
+    // Large unregistered Gather receives share the whole channel pool.
+    // Small messages and registered plans retain the original geometry.
+    if (p2pTasks[dir] != nullptr && p2pTasks[dir]->collAPI == mcclFuncGather &&
+        bytes[dir] >= (128LL << 20) && protocol[dir] == MCCL_PROTO_SIMPLE &&
+        !ipcRegistered[dir] && !netRegistered[dir] && isMp32LocalP2p(comm) &&
+        comm->buffSizes[MCCL_PROTO_SIMPLE] == (20 << 20) &&
+        comm->p2pnChannels == 32 && comm->p2pnChannelsPerPeer == 32 &&
+        comm->regCache.population == 0) {
+      nChannels[dir] = comm->p2pnChannels;
+    }
+
     // Update number of channels propagated to the profiler
     if (p2pTasks[dir]) p2pTasks[dir]->nChannels = nChannels[dir];
   }
@@ -955,11 +1091,31 @@ static mcclResult_t addP2pToPlan(
   struct mcclDevWorkP2p* work;
   work = (struct mcclDevWorkP2p*)(workNode+1);
   work->nP2pChannels = comm->p2pnChannels;
-  work->channelBase = base;
+  work->channelBase = base | (sliceSteps[1] > 1 ? mcclP2pSendCoalesced : 0) |
+      (sliceSteps[0] > 1 ? mcclP2pRecvCoalesced : 0);
   work->nSendChannels = nChannels[1];
   work->sendProtoLL = protoLL[1];
   work->sendNetReg = netRegistered[1];
   work->sendIpcReg = ipcRegistered[1];
+  // AllToAll send/recv work is balanced overall, but the optimal warp split
+  // shifts with message size: small transfers need more send-side issue
+  // parallelism, large transfers need more receive-side drain bandwidth.
+  work->p2pSendPercent = 0;
+  if (isMp32LocalP2p(comm) && p2pAlltoall &&
+      p2pPeerBytes >= mcclParamP2pAlltoallPeerThreshold()) {
+    int p2pSendPercent = mcclParamP2pAlltoallSendPercent();
+    if (p2pPeerBytes <= mcclParamP2pAlltoallSendPercentSmallMaxPeer()) {
+      p2pSendPercent = mcclParamP2pAlltoallSendPercentSmall();
+    } else if (p2pPeerBytes <= mcclParamP2pAlltoallSendPercentMidMaxPeer()) {
+      p2pSendPercent = mcclParamP2pAlltoallSendPercentMid();
+    }
+    work->p2pSendPercent = p2pSendPercent;
+  }
+  if (p2pAlltoall) {
+    INFO(MCCL_P2P, "AllToAll work peerBytes %zu step %d/%d chunk %d/%d channels %d/%d base %d sendPct %d", p2pPeerBytes,
+         stepSize[0], stepSize[1], chunkSize[0], chunkSize[1], nChannels[0], nChannels[1], base,
+         work->p2pSendPercent);
+  }
   work->sendChunkSize_u32fp8 = chunkDataSize_u32fp8[1];
   work->sendRank = sendRank;
   work->sendAddr = sendAddr;
@@ -981,8 +1137,8 @@ static mcclResult_t addP2pToPlan(
   for (int dir=0; dir < nProxyOps; dir++) {
     struct mcclProxyOp* op = &proxyOps[dir];
     op->root = dir ? sendRank : recvRank;
-    op->sliceSteps = 1;
-    op->chunkSteps = 1;
+    op->sliceSteps = sliceSteps[dir];
+    op->chunkSteps = chunkSteps[dir];
     op->dtype = mcclInt8;
     op->redOp = mcclSum;
     op->protocol = protocol[dir];
@@ -1037,7 +1193,7 @@ static mcclResult_t addP2pToPlan(
           proxyOps[dir].nbytes = partEnd - partBeg;
           proxyOps[dir].nsteps = DIVUP(proxyOps[dir].nbytes, MCCL_MAX_NET_SIZE);
         } else {
-          proxyOps[dir].nsteps = divUp(partEnd-partBeg, chunkDataSize);
+          proxyOps[dir].nsteps = divUp(partEnd-partBeg, chunkDataSize) * sliceSteps[dir];
           proxyOps[dir].nbytes = std::min(partEnd-partBeg, chunkDataSize);
         }
         if (proxyOps[dir].protocol == MCCL_PROTO_LL) {
@@ -1080,7 +1236,12 @@ static int calcP2pChannelCount(size_t totalSize, int minChannels, int maxChannel
   return nChannels;
 }
 
-static bool isDenseAlltoallP2p(struct mcclComm* comm, struct mcclKernelPlanner::Peer* peers, int nRanks, size_t minPeerBytes) {
+static constexpr size_t kDenseAlltoallP2p1ChMinBytes = 0;
+
+// Also return the largest per-peer payload so the caller can select the
+// small/large dense-AllToAll tuning without walking the queues twice.
+static bool isDenseAlltoallP2p(struct mcclComm* comm, struct mcclKernelPlanner::Peer* peers, int nRanks,
+                               size_t minPeerBytes, size_t* maxPeerBytes = nullptr) {
   bool symmetricSendRecv = true;
   bool alltoallApi = true;
   int sendPeerCount = 0;
@@ -1105,6 +1266,7 @@ static bool isDenseAlltoallP2p(struct mcclComm* comm, struct mcclKernelPlanner::
     if (sendCount > 0) sendPeerCount++;
     if (sendCount > 0 && remotePeer) sendNetCount += sendCount;
   }
+  if (maxPeerBytes != nullptr) *maxPeerBytes = maxSendBytes;
   return alltoallApi && symmetricSendRecv && sendPeerCount > 1 && (comm->nNodes == 1 || sendNetCount > 1) && maxSendBytes >= minPeerBytes;
 }
 
@@ -1145,62 +1307,102 @@ static bool isScatterP2p(struct mcclKernelPlanner::Peer* peers, int nRanks) {
   return scatterApi;
 }
 
+static bool isMp32LocalP2p(struct mcclComm* comm) {
+  return mcclP2pAlltoallShape(comm);
+}
+
+static bool isSingleScatterP2p(struct mcclKernelPlanner::Peer* peers, int nRanks) {
+  int recvCount = 0;
+  for (int peer = 0; peer < nRanks; peer++) {
+    struct mcclTaskP2p* send = mcclIntruQueueHead(&peers[peer].sendQueue);
+    struct mcclTaskP2p* recv = mcclIntruQueueHead(&peers[peer].recvQueue);
+    if ((send != nullptr && send->next != nullptr) ||
+        (recv != nullptr && recv->next != nullptr)) return false;
+    recvCount += recv != nullptr;
+  }
+  return recvCount == 1;
+}
+
+// Keep the existing AllToAll/Send/Recv copy8 policy. Pure unregistered Gather
+// plans can use copy6 in the measured MP32, 20 MiB buffer configuration.
+static void selectMp32P2pCopyKernel(struct mcclComm* comm, struct mcclKernelPlan* plan) {
+  if (!isMp32LocalP2p(comm) || mcclIntruQueueEmpty(&plan->workQueue)) return;
+  struct mcclTaskP2p* firstTask = mcclIntruQueueHead(&plan->p2pTaskQueue);
+  const bool gatherOnly = firstTask != nullptr && firstTask->collAPI == mcclFuncGather;
+  if (gatherOnly && (comm->buffSizes[MCCL_PROTO_SIMPLE] != (20 << 20) ||
+                     comm->p2pnChannelsPerPeer != 32)) return;
+  uint64_t gatherSends = 0, gatherRecvs = 0;
+  for (struct mcclTaskP2p* task = mcclIntruQueueHead(&plan->p2pTaskQueue);
+       task != nullptr; task = task->next) {
+    if (gatherOnly) {
+      if (task->collAPI != mcclFuncGather) return;
+      // Do not combine multiple Gather calls to the same root under this policy.
+      uint64_t& peers = task->func == mcclFuncSend ? gatherSends : gatherRecvs;
+      uint64_t peerBit = 1ULL << task->root;
+      if (peers & peerBit) return;
+      peers |= peerBit;
+    } else if (task->collAPI != mcclFuncAlltoAll && task->collAPI != mcclFuncSend &&
+               task->collAPI != mcclFuncRecv) return;
+  }
+  bool gatherReceive = false, gatherLocalCopy = false, gatherRootCopy4 = false;
+  for (struct mcclWorkList* node = mcclIntruQueueHead(&plan->workQueue);
+       node != nullptr; node = node->next) {
+    if (node->workType != mcclDevWorkTypeP2p) return;
+    struct mcclDevWorkP2p* work = (struct mcclDevWorkP2p*)(node+1);
+    if (work->sendIpcReg || work->recvIpcReg || work->sendNetReg || work->recvNetReg ||
+        work->scatterFanout) return;
+    size_t bytes = work->sendBytes > work->recvBytes ? work->sendBytes : work->recvBytes;
+    if (gatherOnly) {
+      if (bytes < (4ULL << 20) || work->sendProtoLL || work->recvProtoLL) return;
+      gatherReceive |= work->recvBytes > 0 && work->recvRank != comm->rank;
+      gatherLocalCopy |= work->sendRank == comm->rank && work->recvRank == comm->rank &&
+          work->sendAddr != work->recvAddr;
+      gatherRootCopy4 |= bytes >= (512ULL << 20) && bytes < (768ULL << 20);
+    }
+    if ((gatherOnly ? mcclDevKernelP2pGather6 : mcclDevKernelP2pCopy8) == nullptr ||
+        bytes < mcclParamP2pAlltoallPeerThreshold()) return;
+  }
+  // Keep grouped Gather calls with different roots on the original kernel too.
+  if (gatherOnly && ((gatherSends & (gatherSends-1)) ||
+      (gatherReceive && (gatherSends & ~(1ULL << comm->rank))))) return;
+  // In the 4--5 GiB window only OOP roots benefit from copy6.
+  // Senders and in-place roots retain copy4 throughout that window.
+  if (gatherOnly && gatherRootCopy4 && (!gatherReceive || !gatherLocalCopy)) return;
+  plan->kernelFn = gatherOnly ? mcclDevKernelP2pGather6 : mcclDevKernelP2pCopy8;
+  plan->kernelSpecialized = true;
+  INFO(MCCL_P2P, "P2P copy%d kernel selected (%s)", gatherOnly ? 6 : 8, gatherOnly ? "Gather" : "AllToAll/SendRecv");
+}
+
 static mcclResult_t scheduleP2pTasksToPlan(
     struct mcclComm* comm, struct mcclKernelPlan* plan, struct mcclKernelPlanBudget* budget
   ) {
   int nRanks = comm->nRanks;
   struct mcclKernelPlanner::Peer* peers = comm->planner.peers;
   bool scatterFanout = isScatterP2p(peers, nRanks);
+  size_t denseAlltoallMaxPeerBytes = 0;
+  bool denseAlltoallP2p = isDenseAlltoallP2p(comm, peers, nRanks, kDenseAlltoallP2p1ChMinBytes,
+                                             &denseAlltoallMaxPeerBytes);
+  bool mp32LocalP2p = isMp32LocalP2p(comm);
+  bool parallelScatter = scatterFanout && mp32LocalP2p && isSingleScatterP2p(peers, nRanks);
 
-  // Keep the legacy single-node P2P launch width.  The 2.11 scheduler used
-  // 512 threads for single-node P2P.  The current NET/work-batch path keeps
-  // 640 for every multi-node shape; applying the old rank-only condition to
-  // multi-node fan-out can stall the proxy batch.
-  int p2pNthreads = comm->nNodes > 1 ? MCCL_MAX_NTHREADS : 512;
-  plan->threadPerBlock = std::max(plan->threadPerBlock, p2pNthreads);
+  // Queue classification stays here; all policy values live in auto_tuning.
+  const bool gatherP2p = isGatherP2p(comm, peers, nRanks);
+  const mcclTuning::Channels policyChannels = mcclTuning::p2pChannels(
+      {comm->nNodes, nRanks, comm->maxNetBw}, comm->p2pnChannels,
+      comm->p2pnChannelsPerPeer, gatherP2p, scatterFanout, denseAlltoallP2p,
+      MCCL_MAX_NTHREADS, mp32LocalP2p, comm->p2pMaxPeers);
+  int nChannelsMin = policyChannels.minimum;
+  int nChannelsMax = policyChannels.maximum;
+  plan->threadPerBlock = std::max(plan->threadPerBlock, policyChannels.threads);
   if (!plan->kernelSpecialized) {
     plan->kernelFn = mcclDevKernelForFunc[mcclDevFuncId_P2p()];
     plan->kernelSpecialized = mcclDevKernelForFuncIsSpecialized[mcclDevFuncId_P2p()];
   }
-
-  // Compute how much to split operations
-  // Try to use all channels
-  int nChannelsMax = comm->p2pnChannelsPerPeer;
-  int nChannelsMin = nChannelsMax;
-  // Try to use all channels, but one channel per operation.
-  while (nChannelsMin*nRanks > comm->p2pnChannels && nChannelsMin > 1) nChannelsMin /= 2;
-
-  if (isGatherP2p(comm, peers, nRanks)) {
-    // The measured exception is exactly two nodes with eight ranks per node
-    // (16 ranks total): use one channel per Gather peer. Keep two channels as
-    // the default for every other multi-node Gather shape. The generic
-    // size-based planner still limits this cap when the communicator has
-    // fewer channels available.
-    bool isTwoNode16RankGather = comm->nNodes == 2 && nRanks == 16;
-    int gatherNChannelsMax = isTwoNode16RankGather ? 1 : 2;
-    nChannelsMax = std::min(nChannelsMax, gatherNChannelsMax);
-    nChannelsMin = std::min(nChannelsMin, nChannelsMax);
-    TRACE(MCCL_P2P, "Gather P2P channel cap %d (nNodes %d nRanks %d specialTwoNode16Rank %d min %d max %d)",
-          gatherNChannelsMax, comm->nNodes, nRanks, isTwoNode16RankGather ? 1 : 0,
-          nChannelsMin, nChannelsMax);
-  }
-
-  if (scatterFanout) {
-    nChannelsMin = nChannelsMax = std::min(nChannelsMax, 4);
-    TRACE(MCCL_P2P, "Scatter P2P channel cap 4");
-  }
-
-  int denseAlltoallP2pNChannelsPerPeer = kDenseAlltoallP2pNChannelsPerPeer;
-  bool denseAlltoallP2p = isDenseAlltoallP2p(comm, peers, nRanks, kDenseAlltoallP2p1ChMinBytes);
+  TRACE(MCCL_TUNING, "P2P policy %s channels %d..%d threads %d",
+        policyChannels.rule, nChannelsMin, nChannelsMax, policyChannels.threads);
   if (denseAlltoallP2p) {
-    if (denseAlltoallP2pNChannelsPerPeer == -1) {
-      denseAlltoallP2pNChannelsPerPeer = (comm->nNodes > 1 && comm->maxNetBw > 0.0f && comm->maxNetBw < 40.0f) ? 8 : 4;
-      TRACE(MCCL_P2P, "Dense AllToAll P2P channels per peer auto set to %d (nNodes %d maxNetBw %.1f GB/s)",
-            denseAlltoallP2pNChannelsPerPeer, comm->nNodes, comm->maxNetBw);
-    }
-  }
-  if (denseAlltoallP2pNChannelsPerPeer > 0 && denseAlltoallP2p) {
-    nChannelsMin = nChannelsMax = std::min(nChannelsMax, denseAlltoallP2pNChannelsPerPeer);
+    INFO(MCCL_P2P, "Dense AllToAll peerBytes %zu threshold %ld channels %d",
+         denseAlltoallMaxPeerBytes, (long)mcclParamP2pAlltoallPeerThreshold(), nChannelsMax);
   }
 
   // Save the total count of send/recv tasks in the plan
@@ -1240,12 +1442,15 @@ static mcclResult_t scheduleP2pTasksToPlan(
       } else {
         // Ensure room for worst case of one new batch per channel.
         if (!testBudget(budget, plan->nWorkBatches+nChannelsMax, plan->workBytes + sizeof(struct mcclDevWorkP2p))) {
+          // The plan can be finalized from this early exit as well.
+          selectMp32P2pCopyKernel(comm, plan);
           return mcclSuccess;
         }
         struct mcclTaskP2p* p2pTasks[2] = { recv, send };
-        MCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, round, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes, planTotalTasks, p2pTasks, scatterFanout));
+        MCCLCHECK(addP2pToPlan(comm, plan, nChannelsMin, nChannelsMax, round, sendRank, sendBuff, sendBytes, recvRank, recvBuff, recvBytes, planTotalTasks, p2pTasks, scatterFanout && !parallelScatter));
         if (send != nullptr) {
           mcclIntruQueueDequeue(&peers[sendRank].sendQueue);
+          if (send->launchCompletionEvent) plan->launchCompletionEvent = send->launchCompletionEvent;
           // Profiler - We can overwrite groupAPI event handles here since all operations here belong to the same group
           plan->groupApiEventHandle = send->groupApiEventHandle;
           mcclIntruQueueEnqueue(&plan->p2pTaskQueue, send);
@@ -1254,6 +1459,7 @@ static mcclResult_t scheduleP2pTasksToPlan(
         }
         if (recv != nullptr) {
           mcclIntruQueueDequeue(&peers[recvRank].recvQueue);
+          if (recv->launchCompletionEvent) plan->launchCompletionEvent = recv->launchCompletionEvent;
           // Profiler - We can overwrite groupAPI event handles here since all operations here belong to the same group
           plan->groupApiEventHandle = recv->groupApiEventHandle;
           mcclIntruQueueEnqueue(&plan->p2pTaskQueue, recv);
@@ -1263,6 +1469,7 @@ static mcclResult_t scheduleP2pTasksToPlan(
       }
     }
   }
+  selectMp32P2pCopyKernel(comm, plan);
   return mcclSuccess;
 }
 
@@ -1455,6 +1662,9 @@ static mcclResult_t uploadProxyOps(struct mcclComm* comm, struct mcclKernelPlan*
 static mcclResult_t hostStreamPlanTask(struct mcclComm* comm, struct mcclKernelPlan* plan) {
   MCCLCHECK(mcclProfilerStartGroupEvent(plan));
   MCCLCHECK(mcclProfilerStartTaskEvents(plan));
+  MCCL_EBPF_USDT_PROBE7(plan_ready, comm->commHash, comm->rank, comm->opCount,
+                        plan->collOpCount, plan->nWorkBatches,
+                        countOneBits(plan->channelMask), plan->persistent);
   if (mcclIntruQueueHead(&plan->proxyOpQueue)) {
     MCCLCHECK(uploadProxyOps(comm, plan));
     MCCLCHECK(mcclProxyStart(comm));
@@ -1596,6 +1806,7 @@ mcclResult_t mcclLaunchPrepare(struct mcclComm* comm) {
       plan->comm = comm;
       plan->reclaimer.fn = reclaimPlan;
       plan->persistent = persistent;
+      plan->cgaClusterSize = comm->config.cgaClusterSize;
       // finishPlan() promotes mcclDevWorkStorageType[Fifo|Persistent]->Args if the work can fit.
       plan->workStorageType = persistent ? mcclDevWorkStorageTypePersistent
                                          : mcclDevWorkStorageTypeFifo;
@@ -1752,6 +1963,8 @@ mcclResult_t mcclLaunchKernel(struct mcclComm* comm, struct mcclKernelPlan* plan
   musaStream_t launchStream = planner->streams->stream;
 
   MCCLCHECK(mcclProfilerStartKernelLaunchEvent(plan, launchStream));
+  MCCL_EBPF_USDT_PROBE6(kernel_launch, comm->commHash, comm->rank, comm->opCount,
+                        nChannels, block.x, plan->persistent);
 
   void* extra[] = {
     MU_LAUNCH_PARAM_BUFFER_POINTER, plan->kernelArgs,
@@ -1768,10 +1981,11 @@ mcclResult_t mcclLaunchKernel(struct mcclComm* comm, struct mcclKernelPlan* plan
   if (MUSART_VERSION >= 39380 && driverVersion >= 39380) {
   #if MUSART_VERSION >= 39380
     int compCap = comm->compCap;
-    unsigned int clusterSize = (compCap >= 61) ? comm->config.cgaClusterSize : 0;
+    unsigned int clusterSize = (compCap >= 61) ? plan->cgaClusterSize : 0;
 
     MUlaunchConfig launchConfig = {0};
     MUlaunchAttribute launchAttrs[6] = {};
+    int userEventAttr = -1;
     int attrs = 0;
     /* Cooperative Group Array (CGA)
      * On sm90 and later we have an extra level of hierarchy where we
@@ -1801,9 +2015,13 @@ mcclResult_t mcclLaunchKernel(struct mcclComm* comm, struct mcclKernelPlan* plan
     #if MUSART_VERSION >= 40330
     enum mcclImplicitOrder implicitOrder;
     MCCLCHECKGOTO(getImplicitOrder(&implicitOrder, plan->persistent, driverVersion), ret, do_return);
-    if (implicitOrder == mcclImplicitOrderLaunch) {
+    if (implicitOrder == mcclImplicitOrderLaunch || (plan->launchCompletionEvent != nullptr && driverVersion >= 40330)) {
+      if (implicitOrder != mcclImplicitOrderLaunch) userEventAttr = attrs;
       launchAttrs[attrs].id = MU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT;
-      launchAttrs[attrs].value.launchCompletionEvent.event = comm->sharedRes->launchEvent;
+      // One launch attribute serves both the user and implicit launch ordering.
+      planner->lastKernelLaunchEvent = plan->launchCompletionEvent
+          ? plan->launchCompletionEvent : comm->sharedRes->launchEvent;
+      launchAttrs[attrs].value.launchCompletionEvent.event = planner->lastKernelLaunchEvent;
       launchAttrs[attrs].value.launchCompletionEvent.flags = 0;
       attrs++;
     }
@@ -1830,15 +2048,42 @@ mcclResult_t mcclLaunchKernel(struct mcclComm* comm, struct mcclKernelPlan* plan
     launchConfig.attrs = launchAttrs;
     launchConfig.numAttrs = attrs;
     launchConfig.hStream = launchStream;
-    MUCHECKGOTO(muLaunchKernelEx(&launchConfig, fn, nullptr, extra), ret, do_return);
+    if (plan->launchCompletionEvent && (MUSART_VERSION < 40330 || driverVersion < 40330)) {
+      WARN("MUSA launch-completion events unavailable; recording the user event before launch");
+      MUSACHECKGOTO(musaEventRecord(plan->launchCompletionEvent, launchStream), ret, do_return);
+    }
+    {
+      MUresult launchResult = pfn_muLaunchKernelEx(&launchConfig, fn, nullptr, extra);
+      // Some MUSA drivers expose this attribute in headers but reject it at
+      // runtime. A rejected launch has not executed. Retry only without the
+      // user-event attribute, using NCCL's pre-launch event fallback. Never
+      // remove an attribute required by implicit launch ordering.
+      if (userEventAttr >= 0 && (launchResult == MUSA_ERROR_INVALID_VALUE ||
+                                launchResult == MUSA_ERROR_NOT_SUPPORTED)) {
+        WARN("MUSA driver rejected launch-completion events; recording the user event before launch");
+        for (int i = userEventAttr; i + 1 < attrs; ++i) launchAttrs[i] = launchAttrs[i + 1];
+        launchConfig.numAttrs = attrs - 1;
+        MUSACHECKGOTO(musaEventRecord(plan->launchCompletionEvent, launchStream), ret, do_return);
+        launchResult = pfn_muLaunchKernelEx(&launchConfig, fn, nullptr, extra);
+      }
+      if (launchResult != MUSA_SUCCESS) {
+        WARN("muLaunchKernelEx failed with MUSA error %d", int(launchResult));
+        ret = mcclUnhandledMusaError;
+        goto do_return;
+      }
+    }
   #endif
   } else {
     // Standard kernel launch
+    if (plan->launchCompletionEvent)
+      MUSACHECKGOTO(musaEventRecord(plan->launchCompletionEvent, launchStream), ret, do_return);
     MUCHECKGOTO(muLaunchKernel(fn, grid.x, grid.y, grid.z, block.x, block.y, block.z, smem, launchStream, nullptr, extra), ret, do_return);
   }
 
 do_return:
   MCCLCHECK(mcclProfilerStopKernelLaunchEvent(plan));
+  MCCL_EBPF_USDT_PROBE4(kernel_launch_done, comm->commHash, comm->rank,
+                        comm->opCount, ret);
   return ret;
 }
 
@@ -1921,7 +2166,9 @@ mcclResult_t mcclLaunchFinish(struct mcclComm* comm) {
       // Incorporate launch event into per-device (context) launch order.
       MCCLCHECK(mcclStrongStreamAcquiredWorkStream(planner->capturingGraph, &comm->context->launchOrder, concurrent, &launchOrder));
       // If we don't have launch events (requires MUSA 12.3) then just use completion event (serialize execution).
-      MUSACHECK(musaStreamWaitEvent(launchOrder, implicitOrder == mcclImplicitOrderLaunch ? comm->sharedRes->launchEvent : finishedEvent));
+      MUSACHECK(musaStreamWaitEvent(launchOrder, implicitOrder == mcclImplicitOrderLaunch
+          ? (planner->lastKernelLaunchEvent ? planner->lastKernelLaunchEvent : comm->sharedRes->launchEvent)
+          : finishedEvent));
       // Release launchOrder as acquired in mcclLaunchPrepare()
       MCCLCHECK(mcclStrongStreamRelease(planner->capturingGraph, &comm->context->launchOrder, concurrent));
     }
@@ -2009,6 +2256,25 @@ static mcclResult_t topoGetAlgoInfo(
   ) {
   float (*table)[MCCL_NUM_PROTOCOLS] = (float (*)[MCCL_NUM_PROTOCOLS])collCostTable;
 
+  // Filter after plugin tuning. Optional unavailable selections retain the
+  // original table; mandatory ones must not silently choose a different algo.
+  if (info->algMask) {
+    bool available = false;
+    for (int a = 0; a < MCCL_NUM_ALGORITHMS; ++a)
+      for (int p = 0; p < MCCL_NUM_PROTOCOLS; ++p)
+        if ((info->algMask & (1ull << (a*MCCL_NUM_PROTOCOLS+p))) && table[a][p] >= 0)
+          available = true;
+    if (!available && info->collConfig.forceAlgSelection) {
+      WARN("%s: no available algorithm/protocol matches the per-call selection", mcclFuncToString(info->func));
+      return mcclInvalidArgument;
+    }
+    if (available) {
+      for (int a = 0; a < MCCL_NUM_ALGORITHMS; ++a)
+        for (int p = 0; p < MCCL_NUM_PROTOCOLS; ++p)
+          if (!(info->algMask & (1ull << (a*MCCL_NUM_PROTOCOLS+p)))) table[a][p] = MCCL_ALGO_PROTO_IGNORE;
+    }
+  }
+
   float minTime = 3600000000.0;
   int algorithm = info->algorithm = MCCL_ALGO_UNDEF;
   int protocol = info->protocol = MCCL_PROTO_UNDEF;
@@ -2046,7 +2312,29 @@ static mcclResult_t topoGetAlgoInfo(
   if (simInfo) simInfo->estimatedTime = time;
   TRACE(MCCL_COLL, "%ld Bytes -> Algo %d proto %d time %f", nBytes, info->algorithm, info->protocol, time);
 
-  int nc = comm->nChannels;
+  const bool nativeChannelOp = info->func == mcclFuncAllReduce ||
+      info->func == mcclFuncAllGather || info->func == mcclFuncReduceScatter ||
+      info->func == mcclFuncBroadcast || info->func == mcclFuncReduce;
+  // AllGather/Broadcast are byte-copy tasks after collTaskAppend. Reductions
+  // are calibrated for FP32 sum. Tuner/per-call settings take precedence.
+  // Multi-task groups retain the original policy; aggregated bytes must not
+  // promote individually small collectives into the bandwidth profile.
+  const bool calibratedType = (info->datatype == mcclFloat32 && info->opDev.op == mcclDevSum) ||
+      info->func == mcclFuncAllGather || info->func == mcclFuncBroadcast;
+  const bool useChannelPolicy = comm->autoCollChannelTarget > 0 && !comm->tuner &&
+      !info->aggIsolate && comm->planner.nTasksColl == 1 && nativeChannelOp && calibratedType &&
+      info->algorithm == MCCL_ALGO_RING && info->protocol == MCCL_PROTO_SIMPLE;
+  const int baselineChannels = comm->autoCollChannelTarget > 0 ? comm->collChannels : comm->nChannels;
+  // All calibrated native collectives use the common minimum-rank-MP bound.
+  // Keep the physical pool at its calibrated width; this only limits the
+  // work grid for a Ring/SIMPLE collective on a heterogeneous communicator.
+  const bool limitChannelsToMPs = nativeChannelOp;
+  int nc = mcclTuning::collectiveWorkChannels(baselineChannels, comm->nChannels,
+      comm->autoCollChannelTarget, useChannelPolicy, nBytes, limitChannelsToMPs);
+  if (useChannelPolicy && nBytes >= (size_t(4) << 20))
+    TRACE(MCCL_TUNING, "Auto collective channels: %s bytes=%zu baseline=%d pool=%d MP-bound=%d selected=%d",
+          mcclFuncToString(info->func), nBytes, baselineChannels, comm->nChannels,
+          comm->autoCollChannelTarget, nc);
   int nt = comm->maxThreads[info->algorithm][info->protocol];
   int threadThreshold = comm->threadThresholds[info->algorithm][info->protocol];
   if (info->algorithm == MCCL_ALGO_COLLNET_DIRECT) {
@@ -2138,7 +2426,7 @@ static mcclResult_t getAlgoInfo(
   } else {
     MCCLCHECK(topoGetAlgoInfo(comm, info, nBytes, (float **)collCostTable, simInfo));
     // MCCL_CTA_POLICY_EFFICIENCY requires user (non-symmetric) buffer registration (currently unsupported with MNMTL)
-    if (comm->config.CTAPolicy == MCCL_CTA_POLICY_EFFICIENCY && mcclGetEnv("MCCL_ALGO") == NULL && mcclGetEnv("MCCL_PROTO") == NULL && !comm->MNMTL) {
+    if ((info->collConfig.CTAPolicy & MCCL_CTA_POLICY_EFFICIENCY) && !info->algMask && mcclGetEnv("MCCL_ALGO") == NULL && mcclGetEnv("MCCL_PROTO") == NULL && !comm->MNMTL) {
       // make algorithm selection based on buffer registration
       // there can be other specialized policies for algorithms and protocols pickup in the future
       MCCLCHECK(mcclRegFind(comm, info->sendbuff, sendbuffSize, &regSendBuf));
@@ -2162,6 +2450,16 @@ static mcclResult_t getAlgoInfo(
   }
 
   info->nMaxChannels = nMaxChannels == 0 ? info->nMaxChannels : nMaxChannels;
+  if (info->collConfig.size) {
+    int cap = std::min(comm->nChannels, info->collConfig.maxCTAs);
+    if (info->algorithm == MCCL_ALGO_MTLS || info->algorithm == MCCL_ALGO_MTLS_TREE)
+      cap = std::min(cap, std::min(comm->mtlsChannels, info->collConfig.mtlsCTAs));
+    info->nMaxChannels = std::max(1, std::min(cap, std::max(int(info->nMaxChannels), info->collConfig.minCTAs)));
+    INFO(MCCL_TUNING, "CollConfig %s algo=%s proto=%s channels=%d minCTAs=%d maxCTAs=%d CTAPolicy=%d tag=%llu",
+         mcclFuncToString(info->func), mcclAlgoToString(info->algorithm), mcclProtoToString(info->protocol),
+         int(info->nMaxChannels), info->collConfig.minCTAs, info->collConfig.maxCTAs, info->collConfig.CTAPolicy,
+         (unsigned long long)info->collConfig.userProfilerTag);
+  }
   return mcclSuccess;
 }
 
@@ -2212,6 +2510,21 @@ static mcclResult_t calcCollChunking(
   int nstepsPerLoop, nchunksPerLoop;
   size_t loopOffset = 0;
   int stepSize   = comm->buffSizes[info->protocol]/MCCL_STEPS;
+  if (info->protocol == MCCL_PROTO_SIMPLE && info->algorithm == MCCL_ALGO_RING) {
+    // Root collectives keep the small step until each channel has enough work
+    // to amortize the physical step. Multi-node chunk caps are applied below.
+    const bool rootCollective = info->func == mcclFuncBroadcast ||
+        info->func == mcclFuncReduce;
+    const bool bandwidthOperation = info->func == mcclFuncAllReduce ||
+        info->func == mcclFuncAllGather || info->func == mcclFuncReduceScatter ||
+        rootCollective;
+    stepSize = mcclTuning::simpleWorkStep(comm->autoTuning, bandwidthOperation,
+        nBytes, nChannels, stepSize, MCCL_STEPS,
+        rootCollective ? mcclTuning::RootSmallChunkThresholdMultiplier :
+            mcclTuning::AutoSimpleThresholdMultiplier);
+    TRACE(MCCL_TUNING, "Native tuning %d func %d bytes %zu channels %d effective step %d",
+          comm->autoTuning, info->func, nBytes, nChannels, stepSize);
+  }
   int chunkSteps = (info->protocol == MCCL_PROTO_SIMPLE && info->algorithm == MCCL_ALGO_RING) ? info->chunkSteps : 1;
   int sliceSteps = (info->protocol == MCCL_PROTO_SIMPLE && info->algorithm == MCCL_ALGO_RING) ? info->sliceSteps : 1;
   int chunkSize = stepSize*chunkSteps;
@@ -2219,23 +2532,12 @@ static mcclResult_t calcCollChunking(
   if (info->protocol == MCCL_PROTO_LL) chunkSize /= 2;
   if (info->protocol == MCCL_PROTO_LL128) chunkSize = (chunkSize / MCCL_LL128_LINEELEMS) * MCCL_LL128_DATAELEMS;
 
-  // Auto-tune: multi-node Broadcast/Reduce SIMPLE is a 1-D pipeline
-  // (PipelineFrom/To) with only MCCL_STEPS in-flight slots.  The default
-  // 4MiB SIMPLE buffer yields a 512KiB step (DEFAULT_BUFFSIZE/MCCL_STEPS).
-  // MCCL_BUFFSIZE=20M would otherwise grow that step to ~2.5MiB and stall
-  // the pipeline on medium messages even on 400G RoCE.  Cap the work chunk
-  // at 512KiB for every multi-node Broadcast/Reduce; MCCL_BUFFSIZE does not
-  // change this value.  Single-node MTLink keeps the enlarged buffer chunk.
-  if (info->protocol == MCCL_PROTO_SIMPLE &&
-      (info->func == mcclFuncBroadcast || info->func == mcclFuncReduce) &&
-      comm->nNodes > 1) {
-    static constexpr int kBcastReduceNetChunkSize = 1 << 19; // 512KiB
-    int cappedChunkSize = std::min(chunkSize, kBcastReduceNetChunkSize);
-    if (cappedChunkSize != chunkSize) {
-      chunkSize = cappedChunkSize;
-      proxyStepSize = chunkSize / chunkSteps;
-    }
-  }
+  mcclTuning::Chunk rootPolicy = mcclTuning::rootCollectiveChunk(
+      comm->nNodes,
+      info->func == mcclFuncBroadcast || info->func == mcclFuncReduce,
+      info->protocol == MCCL_PROTO_SIMPLE, chunkSize, chunkSteps, proxyStepSize);
+  chunkSize = rootPolicy.bytes;
+  proxyStepSize = rootPolicy.step;
 
   if (info->algorithm == MCCL_ALGO_COLLNET_DIRECT) {
     // Optimize chunkSize / nSteps
@@ -2616,6 +2918,11 @@ static mcclResult_t p2pTaskAppend(
   p2p->datatype = datatype;
   p2p->root = peer;
   p2p->bytes = nBytes;
+  // Initialize on every pool allocation; only the selection input keeps the
+  // original Scatter size. Actual bytes still drive protocol/transfer steps.
+  p2p->tuningBytes = collAPI == mcclFuncScatter ? info->count * mcclTypeSize(datatype) : nBytes;
+  p2p->launchCompletionEvent = info->collConfig.launchCompletionEvent;
+  p2p->profilerTag = info->collConfig.userProfilerTag;
   p2p->eActivationMask = mcclProfilerApiState.eActivationMask;
   p2p->groupApiEventHandle = mcclProfilerApiState.groupApiEventHandle;
   p2p->p2pApiEventHandle = mcclProfilerApiState.p2pApiEventHandle;
@@ -2630,34 +2937,35 @@ static mcclResult_t p2pTaskAppend(
 
   // Mark channels that need pre-connect
   if (comm->rank != peer) {
-    if (!(isSendNotRecv ? planner->peers[peer].sendSeen : planner->peers[peer].recvSeen)) {
-      // planner->peers[peer].send/recvSeen is private to each comm, so we need to set it anyway.
-      (isSendNotRecv ? planner->peers[peer].sendSeen : planner->peers[peer].recvSeen) = true;
-      int round = 0;
-      while (peer != (isSendNotRecv ? comm->p2pSchedule[round].sendRank
-                                    : comm->p2pSchedule[round].recvRank)) {
-        round += 1;
-      }
-      uint8_t base = mcclP2pChannelBaseForRound(comm, round);
-      for (int c=0; c < comm->p2pnChannelsPerPeer; c++) {
-        int channelId = mcclP2pChannelForPart(comm->p2pnChannels, base, c);
-        if (isSendNotRecv) {
-          if (comm->channels[channelId].peers[peer]->send[1].hasSeen == 0) { // P2P uses only 1 connector
-            // the send/recv connector is shared among split shared comms. We need to set hasSeen to
-            // 1 in order to avoid duplicate connection setup if user group sendrecv ops with split
-            // shared comms together.
-            comm->channels[channelId].peers[peer]->send[1].hasSeen = 1;
-            comm->channels[channelId].peers[peer]->send[1].p2pOnly = 1;
-            comm->connectSend[peer] |= (1UL<<channelId);
-            mcclGroupCommPreconnect(comm);
-          }
-        } else {
-          if (comm->channels[channelId].peers[peer]->recv[1].hasSeen == 0) { // P2P uses only 1 connector
-            comm->channels[channelId].peers[peer]->recv[1].hasSeen = 1;
-            comm->channels[channelId].peers[peer]->recv[1].p2pOnly = 1;
-            comm->connectRecv[peer] |= (1UL<<channelId);
-            mcclGroupCommPreconnect(comm);
-          }
+    // Do not stop after the first operation for this peer: a narrower AllToAll
+    // or Scatter may be followed by a SendRecv that selects more channels.
+    // hasSeen is per-connector and also shared across split comms, so scanning
+    // again only connects the channels that are still missing.
+    int round = 0;
+    while (peer != (isSendNotRecv ? comm->p2pSchedule[round].sendRank
+                                  : comm->p2pSchedule[round].recvRank)) {
+      round += 1;
+    }
+    uint8_t base = mcclP2pChannelBaseForRound(comm, round);
+    int nConnectChannels = mcclP2pPreconnectChannelsForApi(comm, p2p->collAPI);
+    for (int c=0; c < nConnectChannels; c++) {
+      int channelId = mcclP2pChannelForPart(comm->p2pnChannels, base, c);
+      if (isSendNotRecv) {
+        if (comm->channels[channelId].peers[peer]->send[1].hasSeen == 0) { // P2P uses only 1 connector
+          // The send/recv connector is shared among split shared comms. Set
+          // hasSeen before connecting to avoid duplicate setup when grouped
+          // send/recv operations use different split comms.
+          comm->channels[channelId].peers[peer]->send[1].hasSeen = 1;
+          comm->channels[channelId].peers[peer]->send[1].p2pOnly = 1;
+          comm->connectSend[peer] |= (1UL<<channelId);
+          mcclGroupCommPreconnect(comm);
+        }
+      } else {
+        if (comm->channels[channelId].peers[peer]->recv[1].hasSeen == 0) { // P2P uses only 1 connector
+          comm->channels[channelId].peers[peer]->recv[1].hasSeen = 1;
+          comm->channels[channelId].peers[peer]->recv[1].p2pOnly = 1;
+          comm->connectRecv[peer] |= (1UL<<channelId);
+          mcclGroupCommPreconnect(comm);
         }
       }
     }
@@ -2700,6 +3008,22 @@ static mcclResult_t collTaskAppend(
   t->chunkSteps = info->chunkSteps;
   t->sliceSteps = info->sliceSteps;
   t->eActivationMask = mcclProfilerApiState.eActivationMask;
+  t->collConfig = info->collConfig;
+  t->aggIsolate = mcclCollConfigIsolate(&info->collConfig) ||
+      info->collConfig.CTAPolicy != comm->config.CTAPolicy;
+  t->collConfig.minCTAs = mcclCollConfigResolve(mcclParamMinCTAs(), info->collConfig.minCTAs,
+      comm->config.minCTAs, 1, MAXCHANNELS);
+  t->collConfig.maxCTAs = mcclCollConfigResolve(mcclParamMaxCTAs(),
+      std::min(info->collConfig.maxCTAs, comm->config.maxCTAs), comm->config.maxCTAs, 1, MAXCHANNELS);
+  if (t->collConfig.minCTAs > t->collConfig.maxCTAs) t->collConfig.minCTAs = 1;
+  t->collConfig.mtlsCTAs = mcclCollConfigResolve(mcclParamMtlsChannels(), info->collConfig.mtlsCTAs,
+      comm->config.mtlsCTAs, 1, MAXCHANNELS);
+  t->collConfig.cgaClusterSize = mcclCollConfigResolve(mcclParamCGAClusterSize(), info->collConfig.cgaClusterSize,
+      comm->config.cgaClusterSize, 0, 8);
+  // Strings/lists are caller-owned and cannot be referenced at GroupEnd.
+  MCCLCHECK(mcclCollConfigAlgMask(&info->collConfig, info->coll, &t->algMask));
+  t->collConfig.algSelection = nullptr;
+  t->collConfig.ext = nullptr;
   t->groupApiEventHandle = mcclProfilerApiState.groupApiEventHandle;
   t->collApiEventHandle = mcclProfilerApiState.collApiEventHandle;
 
@@ -2717,7 +3041,11 @@ static mcclResult_t ceCollTaskAppend(
     struct mcclDevrWindow* recvWin,
     struct mcclDevRedOpFull opDev) {
   const bool transferGraphSupported = mcclCeTransferGraphSupported();
-  const bool allGatherInplace = info->coll == mcclFuncAllGather && info->sendbuff == info->recvbuff;
+  const bool allGatherGraphSupported = mcclCeAllGatherGraphSupported();
+  const size_t allGatherChunkBytes = info->count * mcclTypeSize(info->datatype);
+  const bool allGatherInplace = info->coll == mcclFuncAllGather &&
+      mcclCeAllGatherIsInplace(info->sendbuff, info->recvbuff,
+                               allGatherChunkBytes, comm->rank);
   struct mcclKernelPlanner *planner = &comm->planner;
 
   // Queue base CE init (shared sync window) on the first CE collective call.
@@ -2780,7 +3108,7 @@ static mcclResult_t ceCollTaskAppend(
       && !allGatherInplace
       && comm->ceAllgatherColl.graphExec == nullptr
       && !comm->ceAllgatherColl.graphInitQueued
-      && transferGraphSupported) {
+      && allGatherGraphSupported) {
     struct mcclCeInitTask* ceTask;
     MCCLCHECK(mcclCalloc(&ceTask, 1));
     ceTask->comm = comm;
@@ -2794,7 +3122,7 @@ static mcclResult_t ceCollTaskAppend(
       && allGatherInplace
       && comm->ceAllgatherInplaceColl.graphExec == nullptr
       && !comm->ceAllgatherInplaceColl.graphInitQueued
-      && transferGraphSupported) {
+      && allGatherGraphSupported) {
     struct mcclCeInitTask* ceTask;
     MCCLCHECK(mcclCalloc(&ceTask, 1));
     ceTask->comm = comm;
@@ -2931,7 +3259,7 @@ static mcclResult_t rmaTaskAppend(struct mcclComm* comm, struct mcclInfo* info) 
     mcclIntruQueueEnqueue(&comm->rmaCeInitTaskQueue, ceTask);
     mcclGroupCommJoin(comm, mcclGroupTaskTypeSymRegister);
   }
-  if ((comm->sharedRes->ginState.ginType == MCCL_NET_DEVICE_GIN_PROXY || comm->nNodes > 1) &&
+  if ((mcclRmaPluginRequested() || comm->sharedRes->ginState.ginType == MCCL_NET_DEVICE_GIN_PROXY || comm->nNodes > 1) &&
       !comm->rmaState.rmaProxyState.connected) {
     MCCLCHECK(mcclRmaProxyConnectOnce(comm));
   }
@@ -2997,6 +3325,20 @@ static mcclResult_t rmaTaskAppend(struct mcclComm* comm, struct mcclInfo* info) 
 // thus don't need a task.
 static mcclResult_t taskAppend(struct mcclComm* comm, struct mcclInfo* info) {
   mcclFunc_t collAPI = info->coll;
+  if (info->collConfig.size == 0) MCCLCHECK(mcclParseCollConfig(nullptr, &info->collConfig));
+  info->collConfig.CTAPolicy = mcclCollConfigCTAPolicy(info->collConfig.CTAPolicy,
+      comm->config.CTAPolicy, mcclParamCtaPolicy() != MCCL_CONFIG_UNDEF_INT);
+  // P2P-based collectives have no general-collective algorithm to select.
+  uint64_t ignoredMask;
+  MCCLCHECK(mcclCollConfigAlgMask(&info->collConfig, info->coll, &ignoredMask));
+  if (info->collConfig.launchCompletionEvent && info->count != 0) {
+    mcclGroupCommJoin(comm, mcclGroupTaskTypeCollective);
+    if (comm->planner.userLaunchEvent) {
+      WARN("Only one collective launchCompletionEvent per communicator is supported in a group");
+      return mcclInvalidUsage;
+    }
+    comm->planner.userLaunchEvent = info->collConfig.launchCompletionEvent;
+  }
 
   if (info->coll == mcclFuncSend || info->coll == mcclFuncRecv) {
     MCCLCHECK(p2pTaskAppend(comm, info, info->coll, collAPI, (void*)info->recvbuff, info->count, info->datatype, info->root));
@@ -3019,6 +3361,8 @@ static mcclResult_t taskAppend(struct mcclComm* comm, struct mcclInfo* info) {
     MCCLCHECK(hostToDevRedOp(&opDev, info->op, info->datatype, comm));
 
     if (comm->nRanks == 1) {
+      if (info->collConfig.launchCompletionEvent)
+        MUSACHECK(musaEventRecord(info->collConfig.launchCompletionEvent, info->stream));
       MCCLCHECK(mcclLaunchOneRank(info->recvbuff, info->sendbuff, info->count, opDev, info->datatype, info->stream));
       return mcclSuccess;
     } else {
@@ -3044,12 +3388,23 @@ static mcclResult_t taskAppend(struct mcclComm* comm, struct mcclInfo* info) {
         ceWindowOk = sendWin != nullptr && recvWin != nullptr &&
                      (sendWin->winFlags & recvWin->winFlags & MCCL_WIN_COLL_SYMMETRIC);
       }
+      // The graph-atomic AllReduce implementation accumulates directly in
+      // sendBuff. Out-of-place AllReduce must use the regular kernel path.
+      const bool ceBufferLayoutOk = info->coll != mcclFuncAllReduce ||
+                                    info->sendbuff == info->recvbuff;
       bool ceCandidateOk = comm->symmetricSupport && comm->nNodes == 1 && ceWindowOk &&
-                           comm->config.CTAPolicy == MCCL_CTA_POLICY_ZERO && ceImplemented;
+                           (info->collConfig.CTAPolicy & MCCL_CTA_POLICY_ZERO) && ceImplemented &&
+                           !mcclCollConfigIsolate(&info->collConfig) &&
+                           ceBufferLayoutOk;
+      if (!ceBufferLayoutOk) {
+        INFO(MCCL_COLL, "CE AllReduce fallback to kernel: out-of-place layout sendbuff %p recvbuff %p rank %d nRanks %d count %ld datatype %d",
+             info->sendbuff, info->recvbuff, comm->rank, comm->nRanks,
+             (long)info->count, info->datatype);
+      }
       if (!ceCandidateOk && comm->symmetricSupport && comm->nNodes == 1 && ceImplemented) {
-        TRACE(MCCL_INIT, "CE candidate rejected coll %d rank %d symmetricSupport %d nNodes %d hasSendWin %d hasRecvWin %d ceWindowOk %d CTAPolicy %d zeroPolicy %d ceImplemented %d",
+        TRACE(MCCL_INIT, "CE candidate rejected coll %d rank %d symmetricSupport %d nNodes %d hasSendWin %d hasRecvWin %d ceWindowOk %d ceBufferLayoutOk %d CTAPolicy %d zeroPolicy %d ceImplemented %d",
               info->coll, comm->rank, comm->symmetricSupport, comm->nNodes, sendWin != nullptr, recvWin != nullptr, ceWindowOk,
-              comm->config.CTAPolicy, MCCL_CTA_POLICY_ZERO, ceImplemented);
+              ceBufferLayoutOk, comm->config.CTAPolicy, MCCL_CTA_POLICY_ZERO, ceImplemented);
       }
       if (ceCandidateOk) {
         MCCLCHECK(ceCollTaskAppend(comm, info, sendWin, recvWin, opDev));
@@ -3095,9 +3450,8 @@ static mcclResult_t taskAppend(struct mcclComm* comm, struct mcclInfo* info) {
           // multi-node NET Scatter as one work per peer because its proxy
           // round symmetry is different.
           const size_t scatterBytes = info->count * mcclTypeSize(info->datatype);
-          const int kScatterSegments = comm->nNodes == 1
-              ? std::min<int>(32, std::max<int>(1, divUp(scatterBytes, size_t(16 << 20))))
-              : 1;
+          const int kScatterSegments = mcclTuning::scatterSegments(comm->nNodes, scatterBytes,
+              isMp32LocalP2p(comm), isMp31LocalP2p20MiB(comm) && mcclParamChunkSize() == 0);
           size_t segmentCount = divUp(info->count, (size_t)kScatterSegments);
           if (comm->rank == info->root) {
             for (int r = 0; r < comm->nRanks; r++) {

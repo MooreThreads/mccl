@@ -14,8 +14,10 @@
 #include "collectives.h"
 #include "primitives.h"
 
-template<typename T, typename RedOp>
-struct RunWorkBatch<mcclFuncSendRecv, T, RedOp, MCCL_ALGO_RING, MCCL_PROTO_SIMPLE> {
+// Parameterize the SIMPLE copy unroll so the host can select the deeper-unroll
+// mp32 kernel without duplicating this work-batch implementation.
+template<typename T, typename RedOp, int SimpleP2pUnroll>
+struct RunWorkBatchP2p {
   static_assert(sizeof(T)==1, "SendRecv only works on single byte types T.");
 
   template<typename Proto>
@@ -24,6 +26,11 @@ struct RunWorkBatch<mcclFuncSendRecv, T, RedOp, MCCL_ALGO_RING, MCCL_PROTO_SIMPL
     bool useLargeChunk = (work->sendIpcReg && mcclShmem.comm.isAllMtlink) || work->sendNetReg;
     int chunkSize = useLargeChunk ? MCCL_MAX_NET_SIZE : u32fp8Decode(work->sendChunkSize_u32fp8);
     int stepSize = useLargeChunk ? MCCL_MAX_NET_SIZE : mcclShmem.comm.p2pChunkSize;
+    // The specialized copy8 kernel may be selected for one-step messages;
+    // clamp so its inner unroll never advances past this work's bytes.
+    if (!useLargeChunk && SimpleP2pUnroll == 8) {
+      stepSize = bytes < size_t(chunkSize) ? (int)bytes : chunkSize;
+    }
     Primitives<T, RedOp, FanAsymmetric<0, 1>, 1, Proto, 1>
       prims(tid, tn, nullptr, &work->sendRank, work->sendAddr, nullptr,
             /*redOpArg(ignored)=*/0, group, 1, 1, nullptr, work, stepSize);
@@ -41,6 +48,9 @@ struct RunWorkBatch<mcclFuncSendRecv, T, RedOp, MCCL_ALGO_RING, MCCL_PROTO_SIMPL
     bool useLargeChunk = (work->recvIpcReg && mcclShmem.comm.isAllMtlink) || work->recvNetReg;
     int chunkSize = useLargeChunk ? MCCL_MAX_NET_SIZE : u32fp8Decode(work->recvChunkSize_u32fp8);
     int stepSize = useLargeChunk ? MCCL_MAX_NET_SIZE : mcclShmem.comm.p2pChunkSize;
+    if (!useLargeChunk && SimpleP2pUnroll == 8) {
+      stepSize = bytes < size_t(chunkSize) ? (int)bytes : chunkSize;
+    }
     Primitives<T, RedOp, FanAsymmetric<1, 0>, 1, Proto, 1>
       prims(tid, tn, &work->recvRank, nullptr, nullptr, work->recvAddr,
             /*redOpArg(ignored)=*/0, group, 1, 1, nullptr, work, stepSize);
@@ -143,25 +153,25 @@ struct RunWorkBatch<mcclFuncSendRecv, T, RedOp, MCCL_ALGO_RING, MCCL_PROTO_SIMPL
         } else if (hasSend && hasRecv) {
           if (tid < halfThreads) {
             if (work->recvProtoLL) runRecv<ProtoLLInternal<0>>(tid, halfThreads, group, work);
-            else runRecv<ProtoSimple<1, 1, 4, 0, 0, 0>>(tid, halfThreads, group, work);
+            else runRecv<ProtoSimple<1, 1, SimpleP2pUnroll, 0, 0, 0>>(tid, halfThreads, group, work);
           } else {
             int subtid = tid - halfThreads;
             int subtn = tn - halfThreads;
             if (work->sendProtoLL) runSend<ProtoLLInternal<0>>(subtid, subtn, group + 1, work);
-            else runSend<ProtoSimple<1, 1, 4, 0, 0, 0>>(subtid, subtn, group + 1, work);
+            else runSend<ProtoSimple<1, 1, SimpleP2pUnroll, 0, 0, 0>>(subtid, subtn, group + 1, work);
           }
           group += 2;
         } else if (hasSend) {
           if (tid >= tn - halfThreads) {
             int subtid = tid - (tn - halfThreads);
             if (work->sendProtoLL) runSend<ProtoLLInternal<0>>(subtid, halfThreads, group, work);
-            else runSend<ProtoSimple<1, 1, 4, 0, 0, 0>>(subtid, halfThreads, group, work);
+            else runSend<ProtoSimple<1, 1, SimpleP2pUnroll, 0, 0, 0>>(subtid, halfThreads, group, work);
           }
           group += 2;
         } else if (hasRecv) {
           if (tid < halfThreads) {
             if (work->recvProtoLL) runRecv<ProtoLLInternal<0>>(tid, halfThreads, group, work);
-            else runRecv<ProtoSimple<1, 1, 4, 0, 0, 0>>(tid, halfThreads, group, work);
+            else runRecv<ProtoSimple<1, 1, SimpleP2pUnroll, 0, 0, 0>>(tid, halfThreads, group, work);
           }
           group += 1;
         }
@@ -173,6 +183,36 @@ struct RunWorkBatch<mcclFuncSendRecv, T, RedOp, MCCL_ALGO_RING, MCCL_PROTO_SIMPL
     // Thread range for whole work (send & recv combined)
     int subtid = tid - workIx*nWarpPerWork*WARP_SIZE;
     int subtn = nWarpPerWork*WARP_SIZE;
+    struct mcclDevWorkP2p* work = &works[workIx];
+#if __MUSA_ARCH__ == 320
+    // Unregistered dense AllToAll is send/recv balanced but not perfectly
+    // symmetric at every size. Bias the warp split from the host-side tuning.
+    if (nWorks == 1 && work->p2pSendPercent && !work->sendIpcReg && !work->recvIpcReg &&
+        !work->sendProtoLL && !work->recvProtoLL && mcclShmem.comm.nNodes == 1 &&
+        mcclShmem.comm.nRanks == 8 && mcclShmem.comm.isAllMtlink &&
+        work->sendRank >= 0 && work->recvRank >= 0 &&
+        work->sendRank != mcclShmem.comm.rank && work->recvRank != mcclShmem.comm.rank) {
+      // The host enables this bias only for the validated unregistered mp32
+      // P2P-read path. Recheck the connector mode so a mixed/NET plan can never
+      // inherit the split by accident.
+      uint32_t sendFlags = mcclShmem.channel.peers[work->sendRank]->send[1].flags;
+      uint32_t recvFlags = mcclShmem.channel.peers[work->recvRank]->recv[1].flags;
+      if ((sendFlags & MCCL_P2P_READ) && (recvFlags & MCCL_P2P_READ)) {
+        nSendWarpPerWork = max(1, min(nWarpPerWork-1, nWarpPerWork*work->p2pSendPercent/100));
+        nRecvWarpPerWork = nWarpPerWork - nSendWarpPerWork;
+      }
+    }
+    if (nWorks == 1 && work->sendIpcReg && work->recvIpcReg &&
+        !work->sendProtoLL && !work->recvProtoLL && mcclShmem.comm.isAllMtlink &&
+        work->sendRank != mcclShmem.comm.rank) {
+      uint32_t sendFlags = mcclShmem.channel.peers[work->sendRank]->send[1].flags;
+      uint32_t recvFlags = mcclShmem.channel.peers[work->recvRank]->recv[1].flags;
+      if ((sendFlags & MCCL_P2P_READ) && (recvFlags & MCCL_P2P_READ)) {
+        nSendWarpPerWork = 1;
+        nRecvWarpPerWork = nWarpPerWork - 1;
+      }
+    }
+#endif
 
     // A send primtive of sufficient size requires 2 musa barrier ids.
     constexpr int nSendWarpsForExtraGroup = MCCL_SIMPLE_EXTRA_GROUP_IF_NTHREADS_GE/WARP_SIZE;
@@ -187,7 +227,6 @@ struct RunWorkBatch<mcclFuncSendRecv, T, RedOp, MCCL_ALGO_RING, MCCL_PROTO_SIMPL
     extra = (nWarpPerWork >= nSendWarpsForExtraGroup) ? 1 : 0;
     group += __popc((workSendMask & ~workRecvMask) & ((1<<workIx)-1))*(1+extra);
 
-    struct mcclDevWorkP2p* work = &works[workIx];
     bool hasSend = 1 & (workSendMask>>workIx);
     bool hasRecv = 1 & (workRecvMask>>workIx);
     bool isCopy = work->sendRank == mcclShmem.comm.rank;
@@ -211,16 +250,28 @@ struct RunWorkBatch<mcclFuncSendRecv, T, RedOp, MCCL_ALGO_RING, MCCL_PROTO_SIMPL
       if (work->sendProtoLL) {
         // TODO - We need this split LL to make sure we won't hang. We need more efficient way.
         runSend<ProtoLLInternal<0>>(subtid, subtn, group, work);
+#if __MUSA_ARCH__ >= 310 && __MUSA_ARCH__ < 320
+      } else if (work->sendCoalesced()) {
+        runSend<ProtoSimple<1, mcclP2pCoalescedSteps, SimpleP2pUnroll, 0, 0, 0>>(subtid, subtn, group, work);
+#endif
       } else {
-        runSend<ProtoSimple<1, 1, 4, 0, 0, 0>>(subtid, subtn, group, work);
+        runSend<ProtoSimple<1, 1, SimpleP2pUnroll, 0, 0, 0>>(subtid, subtn, group, work);
       }
     } else {
       if (work->recvProtoLL) {
         // TODO - We need this split LL to make sure we won't hang. We need more efficient way.
         runRecv<ProtoLLInternal<0>>(subtid, subtn, group, work);
+#if __MUSA_ARCH__ >= 310 && __MUSA_ARCH__ < 320
+      } else if (work->recvCoalesced()) {
+        runRecv<ProtoSimple<1, mcclP2pCoalescedSteps, SimpleP2pUnroll, 0, 0, 0>>(subtid, subtn, group, work);
+#endif
       } else {
-        runRecv<ProtoSimple<1, 1, 4, 0, 0, 0>>(subtid, subtn, group, work);
+        runRecv<ProtoSimple<1, 1, SimpleP2pUnroll, 0, 0, 0>>(subtid, subtn, group, work);
       }
     }
   }
 };
+
+template<typename T, typename RedOp>
+struct RunWorkBatch<mcclFuncSendRecv, T, RedOp, MCCL_ALGO_RING, MCCL_PROTO_SIMPLE>
+    : RunWorkBatchP2p<T, RedOp, 4> {};

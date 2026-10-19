@@ -5,12 +5,12 @@ Summary:        Moore Threads Collective Communication Library (MCCL) Runtime
 
 Group:          Development/Libraries
 License:        Apache-2.0 AND BSD-3-Clause AND MIT AND (Apache-2.0 WITH LLVM-exception)
-URL:            http://developer.mthreads.com/mccl
+URL:            https://github.com/MooreThreads/mccl
 Source0:        mccl_${mccl:Major}.${mccl:Minor}.${mccl:Patch}${mccl:Suffix}-${pkg:Revision}+musa${musa:Major}.${musa:Minor}_${pkg:Arch}.txz
 Requires(pre,preun): /sbin/ldconfig
 
 %description
-MCCL (pronounced "Nickel") is a stand-alone library of standard collective
+MCCL (pronounced "Miko") is a stand-alone library of standard collective
 communication routines for GPUs, implementing all-reduce, all-gather, reduce,
 broadcast, and reduce-scatter.
 It has been optimized to achieve high bandwidth on any platform using PCIe,

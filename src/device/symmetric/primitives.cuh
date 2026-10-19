@@ -29,12 +29,9 @@ struct alignas(16) mcclSymkTmaSmem {
   alignas(16) unsigned char payload[mcclSymkTmaChunkBytes];
 };
 
-#if __MUSA_ARCH__ >= 410
-// __grid_constant__ appears to break musa-gdb
+// MUSA MP31 supports kernel-argument address taking through __grid_constant__,
+// as required by the ordinary collective entry points as well.
 #define MCCL_GRID_CONSTANT __grid_constant__
-#else
-#define MCCL_GRID_CONSTANT
-#endif
 
 // flattenIx(pos0, dim0, pos1, dim1, pos2, dim2, ...)
 // Given a position vector `pos` in a rectangular index space with lengths in the `dim`
@@ -136,6 +133,23 @@ struct mcclSymkArgsHandler {
         currentIndexLo = 0;
       }
   }
+
+  // GIN signals and scratch are per physical CTA. Do not give each CTA a
+  // fused work's entire range, as the LD/ST kernels' cooperative helper does.
+  template<typename T, typename Fn>
+    __device__ void forEachWorkNoFusion(Fn const& fn) {
+      uint16_t lo, hi;
+      size_t begin, end;
+      getWorkRange<T>(blockIdx.x, lo, begin, hi, end);
+      for (int w = lo; w <= hi; ++w) {
+        auto const& dw = devWork[w];
+        size_t first = w == lo ? begin : 0;
+        size_t last = w == hi ? end : dw.nElts;
+        fn(last - first, dw.nElts,
+           mcclSymPtr<T>(dw.inputWin, dw.inputOff) + first,
+           mcclSymPtr<T>(dw.outputWin, dw.outputOff) + first);
+      }
+    }
 
   template<typename T, typename Fn>
     __device__ void singleWork(Fn const& fn) {

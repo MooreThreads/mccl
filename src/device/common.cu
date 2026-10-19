@@ -15,7 +15,7 @@
 #include "common.h"
 
 __shared__ mcclShmemData mcclShmem;
-#if __MUSA_ARCH__ < 410
+#if __MUSA_ARCH__ <= 430
   __shared__ ulong2 mcclShmemPerWarp[mcclShmemScratchWarpSize()*(MCCL_MAX_NTHREADS/WARP_SIZE)/sizeof(ulong2)];
 #endif
 

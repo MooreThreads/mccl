@@ -456,12 +456,19 @@ static mcclResult_t socketTryAccept(struct mcclSocket* sock) {
     /* per accept's man page, for linux sockets, the following errors might be already pending errors
      * and should be considered as EAGAIN. To avoid infinite loop in case of errors, we use the retry count*/
     if (++sock->errorRetries == mcclParamRetryCnt()) {
-      WARN("socketTryAccept: exceeded error retry count after %d attempts, %s", sock->errorRetries, strerror(errno));
+      int acceptErrno = errno;
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                       "socket accept retry exhausted attempts=%d retry_limit=%lld errno=%d error=%s accept_fd=%d state=%d",
+                       sock->errorRetries, (long long)mcclParamRetryCnt(), acceptErrno, strerror(acceptErrno),
+                       sock->acceptFd, sock->state);
       return mcclSystemError;
     }
     INFO(MCCL_NET|MCCL_INIT, "Call to accept returned %s, retrying", strerror(errno));
   } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-    WARN("socketTryAccept: Accept failed: %s", strerror(errno));
+    int acceptErrno = errno;
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                     "socket accept failed errno=%d error=%s accept_fd=%d state=%d",
+                     acceptErrno, strerror(acceptErrno), sock->acceptFd, sock->state);
     return mcclSystemError;
   }
   return mcclSuccess;
@@ -599,7 +606,10 @@ static mcclResult_t socketConnectCheck(struct mcclSocket* sock, int errCode, con
     sock->state = mcclSocketStateConnecting;
   } else {
     sock->state = mcclSocketStateError;
-    WARN("%s: connect to %s failed : %s", funcName, mcclSocketToString(&sock->addr, line), strerror(errCode));
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                     "socket connect failed function=%s peer=%s fd=%d err=%d error=%s state=%d",
+                     funcName, mcclSocketToString(&sock->addr, line), sock->fd, errCode,
+                     strerror(errCode), sock->state);
     return mcclSystemError;
   }
   return mcclSuccess;
@@ -625,7 +635,11 @@ static mcclResult_t socketPollConnect(struct mcclSocket* sock) {
   if (ret == 0 || (ret < 0 && errno == EINTR)) {
     return mcclSuccess;
   } else if (ret < 0) {
-    WARN("socketPollConnect to %s failed with error %s", mcclSocketToString(&sock->addr, line), strerror(errno));
+    int pollErrno = errno;
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_SOCKET,
+                     "socket connect poll failed peer=%s fd=%d timeout_ms=%d revents=%d errno=%d error=%s",
+                     mcclSocketToString(&sock->addr, line), sock->fd, timeout, pfd.revents,
+                     pollErrno, strerror(pollErrno));
     return mcclSystemError;
   }
 

@@ -84,7 +84,8 @@ template <typename T>
 static void fillValues(std::vector<uint8_t>* storage, int rank) {
   T* values = reinterpret_cast<T*>(storage->data());
   const size_t count = storage->size() / sizeof(T);
-  for (size_t index = 0; index < count; ++index) values[index] = static_cast<T>(rank + 1);
+  for (size_t index = 0; index < count; ++index)
+    values[index] = static_cast<T>((rank + 1) * 32 + index % 17);
 }
 
 template <typename T>
@@ -93,16 +94,26 @@ static bool validateValues(const std::vector<uint8_t>& storage, size_t elementsP
   const T* values = reinterpret_cast<const T*>(storage.data());
   if (operation == SymmetricAllGather) {
     for (int source = 0; source < nranks; ++source)
-      for (size_t index = 0; index < elementsPerRank; ++index)
-        if (values[static_cast<size_t>(source) * elementsPerRank + index] !=
-            static_cast<T>(source + 1))
+      for (size_t index = 0; index < elementsPerRank; ++index) {
+        const T expected = static_cast<T>((source + 1) * 32 + index % 17);
+        const T got = values[static_cast<size_t>(source) * elementsPerRank + index];
+        if (got != expected) {
+          fprintf(stderr, "AllGather mismatch: rank=%d bytes=%zu source=%d index=%zu got=%g expected=%g\n",
+                  rank, elementsPerRank * sizeof(T), source, index, double(got), double(expected));
           return false;
+        }
+      }
   } else {
-    const T expected = static_cast<T>(nranks * (nranks + 1) / 2);
-    for (size_t index = 0; index < elementsPerRank; ++index)
-      if (values[index] != expected) return false;
+    for (size_t index = 0; index < elementsPerRank; ++index) {
+      const T expected = static_cast<T>(32 * nranks * (nranks + 1) / 2 +
+          nranks * ((static_cast<size_t>(rank) * elementsPerRank + index) % 17));
+      if (values[index] != expected) {
+        fprintf(stderr, "ReduceScatter mismatch: rank=%d bytes=%zu index=%zu got=%g expected=%g\n",
+                rank, elementsPerRank * sizeof(T), index, double(values[index]), double(expected));
+        return false;
+      }
+    }
   }
-  (void)rank;
   return true;
 }
 
@@ -122,8 +133,10 @@ static void* runSymmetric(int rank, int nranks, int localDevice, int) {
 
   mcclCommProperties properties = MCCL_COMM_PROPERTIES_INITIALIZER;
   MCCLCHECK(mcclCommQueryProperties(comm, &properties));
-  if (!properties.deviceApiSupport || properties.ginType != MCCL_GIN_TYPE_GDAKI) {
-    fprintf(stderr, "rank %d: required GDAKI backend is unavailable\n", rank);
+  if (!properties.deviceApiSupport || properties.railedGinType != MCCL_GIN_TYPE_GDAKI) {
+    fprintf(stderr, "rank %d: required rail GDAKI unavailable: deviceApiSupport=%d ginType=%d railedGinType=%d\n",
+            rank, properties.deviceApiSupport, int(properties.ginType), int(properties.railedGinType));
+    MCCLCHECK(mcclCommDestroy(comm));
     return reinterpret_cast<void*>(1);
   }
 
@@ -178,14 +191,20 @@ static void* runSymmetric(int rank, int nranks, int localDevice, int) {
 
     MUSACHECK(musaMemcpy(hostRecv.data(), recv.pointer, bytes * recvFactor,
                          musaMemcpyDeviceToHost));
-    const bool valid = options.datatype == mcclFloat
+    bool valid = options.datatype == mcclFloat
                            ? validateValues<float>(hostRecv, count, rank, nranks,
                                                    options.operation)
                            : validateValues<int32_t>(hostRecv, count, rank, nranks,
                                                      options.operation);
+#ifdef MPI_SUPPORT
+    // All ranks must agree whether to advance to the next collective size.
+    int allValid = valid;
+    MPICHECK(MPI_Allreduce(MPI_IN_PLACE, &allValid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
+    valid = allValid != 0;
+#endif
     success = success && valid;
     if (rank == 0)
-      ginPerfPrintResult("host_collective", options.caseName, "gin_symmetric", "host",
+      ginPerfPrintResult("host_collective", options.caseName, "requested_symmetric", "host",
                          options.dtypeName, bytes, samples, bytes * nranks, valid);
     if (!valid) break;
   }
@@ -208,8 +227,15 @@ int main(int argc, char** argv) {
             argv[0]);
     return 2;
   }
+  if (options.operation == SymmetricReduceScatter && options.datatype != mcclFloat) {
+    fprintf(stderr, "UNSUPPORTED: Host RailA2A ReduceScatter currently supports float32 SUM, not int32\n");
+    return 2;
+  }
   setenv("MCCL_GIN_TYPE", "3", 0);
   setenv("MCCL_SYM_GIN_KERNELS_ENABLE", "1", 1);
+  // Backend resources alone do not prove host collective dispatch. Require the
+  // library to reject fallback; retain TUNING logs as the actual kernel evidence.
+  setenv("MCCL_SYM_KERNEL_REQUIRED", "1", 1);
   setenv("MCCL_SYM_KERNEL",
          options.operation == SymmetricAllGather ? "AllGather_RailRing_LsaSTMC"
                                                  : "ReduceScatter_RailA2A_LsaLD",

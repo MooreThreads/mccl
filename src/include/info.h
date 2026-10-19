@@ -47,6 +47,7 @@ struct mcclInfo {
   unsigned int flags;
   int nDesc;
   mcclWaitSignalDesc_t* signalDescs;
+  mcclCollConfig_t collConfig;
 };
 
 #endif

@@ -20,7 +20,7 @@ ASTYLETAR := $(ASTYLEDIR)/astyle.tar.gz
 ASTYLEBIN := $(ASTYLEDIR)/astyle/build/gcc/bin/astyle
 ASTYLEBLD := $(ASTYLEDIR)/astyle/build/gcc/
 ASTYLEVER := 3.1
-ASTYLEURL := "https://versaweb.dl.sourceforge.net/project/astyle/astyle/astyle%20$(ASTYLEVER)/astyle_$(ASTYLEVER)_linux.tar.gz"
+ASTYLEURL := "https://downloads.sourceforge.net/project/astyle/astyle/astyle%20$(ASTYLEVER)/astyle_$(ASTYLEVER)_linux.tar.gz"
 
 $(ASTYLEDIR) :
 	@mkdir -p $(ASTYLEDIR)

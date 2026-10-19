@@ -203,7 +203,7 @@ Hybrid AlltoAll result: PASSED
 
 ### Issue: LSA barriers not supported
 **Cause:** GPUs not connected through MTLink or PCIe for direct memory access
-**Solution:** Verify GPU topology with `moore threads-smi topo -m` and ensure proper LSA-capable connections
+**Solution:** Verify GPU topology with `mthreads-gmi topo -m` and ensure proper LSA-capable connections
 
 ### Issue: Hybrid synchronization failures
 **Solution:** Ensure both `lsaBarrierCount` and `railGinBarrierCount` match the number of thread blocks in kernel launch configuration

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-EXAMPLES = 01_signal 02_rma_perf
+EXAMPLES = 01_signal 02_rma_perf 03_large_window_register
 
 all: $(EXAMPLES)
 

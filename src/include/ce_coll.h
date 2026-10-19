@@ -136,6 +136,11 @@ bool mcclCeUsePullMode();
 
 bool mcclCeTransferGraphSupported();
 
+bool mcclCeAllGatherGraphSupported();
+
+bool mcclCeAllGatherIsInplace(const void* sendBuff, const void* recvBuff,
+                              size_t chunkBytes, int rank);
+
 mcclResult_t mcclCeInit(struct mcclComm* comm, mcclCeInitTaskType type);
 
 mcclResult_t mcclCeFinalize(struct mcclComm* comm);

@@ -16,6 +16,10 @@
 #include "coop.h"
 #include "utility.h"
 
+#ifndef MCCL_GIN_MAX_CONTEXTS
+#define MCCL_GIN_MAX_CONTEXTS MCCL_GIN_MAX_CONNECTIONS
+#endif
+
 struct mcclDevComm;
 typedef struct mcclDevComm mcclDevComm_t;
 
@@ -67,102 +71,25 @@ struct mcclTeamTagLsa {};
 struct mcclTeamTagRail {};
 #endif
 
-struct mcclDevCommRequirements;
-typedef struct mcclDevCommRequirements mcclDevCommRequirements_t;
-
 struct mcclDevResourceRequirements;
 typedef struct mcclDevResourceRequirements mcclDevResourceRequirements_t;
-
 struct mcclTeamRequirements;
 typedef struct mcclTeamRequirements mcclTeamRequirements_t;
-
-struct mcclCommProperties;
-typedef struct mcclCommProperties mcclCommProperties_t;
+struct mcclDevCommRequirements;
+typedef struct mcclDevCommRequirements mcclDevCommRequirements_t;
+// Host-side requirements and entry points are declared in host.h.
+typedef uint32_t mcclCftLeId;
+typedef mcclCftLeId mcclCftLeId_t;
+typedef struct mcclCftBarrierHandle {
+  mcclDevResourceHandle_t bufHandle;
+  int nBarriers;
+} mcclCftBarrierHandle_t;
 
 typedef enum {
-  MCCL_GIN_CONNECTION_NONE,
-  MCCL_GIN_CONNECTION_FULL,
-  MCCL_GIN_CONNECTION_RAIL,
-} mcclGinConnectionType_t;
-
-struct mcclDevCommRequirements {
-  /* attributes that users should never touch. */
-  size_t size;
-  unsigned int magic;
-  unsigned int version;
-
-  /* attributes that users are able to customize. */
-  mcclDevResourceRequirements_t* resourceRequirementsList;
-  mcclTeamRequirements_t* teamRequirementsList;
-
-  bool lsaMultimem; // Enable multimem on lsa team
-
-  int barrierCount;
-  int lsaBarrierCount;
-  int railGinBarrierCount;
-
-  int lsaLLA2ABlockCount, lsaLLA2ASlotCount;
-
-  bool ginForceEnable;
-  int ginContextCount; // This is a hint, the actual context count in the devcomm may not match.
-  int ginSignalCount; // Guaranteed to start at id=0
-  int ginCounterCount; // Guaranteed to start at id=0
-  mcclGinConnectionType_t ginConnectionType;
-  bool ginExclusiveContexts;
-  int ginQueueDepth;
-  int ginTrafficClass;
-
-  int worldGinBarrierCount;
-};
-
-#define MCCL_DEV_COMM_REQUIREMENTS_INITIALIZER {                               \
-    sizeof(mcclDevCommRequirements_t),           /* size */                    \
-    MCCL_API_MAGIC,                              /* magic */                   \
-    MCCL_VERSION_CODE,                           /* version */                 \
-    nullptr,                                     /* resourceRequirementsList*/ \
-    nullptr,                                     /* teamRequirementsList */    \
-    false,                                       /* lsaMultimem */             \
-    0,                                           /* barrierCount */            \
-    0,                                           /* lsaBarrierCount */         \
-    0,                                           /* railGinBarrierCount */     \
-    0,                                           /* lsaLLA2ABlockCount */      \
-    0,                                           /* lsaLLA2ASlotCount */       \
-    false,                                       /* ginForceEnable */          \
-    4,                                           /* ginContextCount */         \
-    0,                                           /* ginSignalCount */          \
-    0,                                           /* ginCounterCount */         \
-    MCCL_GIN_CONNECTION_NONE,                    /* ginConnectionType */       \
-    false,                                       /* ginExclusiveContexts */    \
-    0,                                           /* ginQueueDepth */           \
-    MCCL_CONFIG_UNDEF_INT,                       /* ginTrafficClass */         \
-    0,                                           /* worldGinBarrierCount */    \
-}
-
-struct mcclDevResourceRequirements {
-  mcclDevResourceRequirements_t* next;
-  size_t bufferSize, bufferAlign;
-  mcclDevResourceHandle_t* outBufferHandle; // If non-null, target assigned during mcclDevCommCreate.
-  int ginSignalCount;
-  int ginCounterCount;
-  mcclGinSignal_t* outGinSignalStart;
-  mcclGinCounter_t* outGinCounterStart;
-};
-
-struct mcclTeamRequirements {
-  mcclTeamRequirements_t* next;
-  mcclTeam_t team;
-  bool multimem;
-  mcclMultimemHandle_t* outMultimemHandle; // If non-null, target assigned during mcclDevCommCreate.
-};
-
-MCCL_EXTERN_C __host__ mcclResult_t mcclCommQueryProperties(mcclComm_t comm, mcclCommProperties_t* props);
-MCCL_EXTERN_C __host__ mcclResult_t mcclDevCommCreate(mcclComm_t comm, mcclDevCommRequirements_t const* reqs, mcclDevComm_t* outDevComm);
-MCCL_EXTERN_C __host__ mcclResult_t mcclDevCommDestroy(mcclComm_t comm, mcclDevComm_t const* devComm);
-
-MCCL_EXTERN_C __host__ mcclResult_t mcclGetLsaMultimemDevicePointer(mcclWindow_t window, size_t offset, void** outPtr);
-MCCL_EXTERN_C __host__ mcclResult_t mcclGetMultimemDevicePointer(mcclWindow_t window, size_t offset, mcclMultimemHandle_t multimem, void** outPtr);
-MCCL_EXTERN_C __host__ mcclResult_t mcclGetLsaDevicePointer(mcclWindow_t window, size_t offset, int lsaRank, void** outPtr);
-MCCL_EXTERN_C __host__ mcclResult_t mcclGetPeerDevicePointer(mcclWindow_t window, size_t offset, int peer, void** outPtr);
+  MCCL_CFT_TEAM_FLAT, MCCL_CFT_TEAM_HIER_MULTIMEM, MCCL_CFT_TEAM_HIER_LSA,
+} mcclCftTeamMode_t;
+typedef enum { MCCL_CFT_NONE = 0, MCCL_CFT = 1, MCCL_CFT_MULTIMEM = 2 } mcclCftCap_t;
+#define MCCL_GIN_MAX_ACTIVE_BACKENDS 4
 
 ////////////////////////////////////////////////////////////////////////////////
 // Team API:

@@ -127,7 +127,7 @@ class MCCLConfig:
         # Apply MCCL_CONFIG_INITIALIZER defaults
         self._cfg.size_ = int(_mccl_bindings.config_dtype.itemsize)
         self._cfg.magic = MCCL_MAGIC  # MCCL protocol magic number for mcclConfig_t validation
-        self._cfg.version = _mccl_bindings.get_version()
+        # Config() uses the header schema version, not the runtime release version.
 
         # Initialize all fields to undef
         self._cfg.blocking = MCCL_UNDEF_INT
@@ -570,7 +570,7 @@ class MCCLDevCommRequirements:
     All parameters can be set during initialization or modified via properties.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
     """
 
     def __init__(
@@ -590,6 +590,7 @@ class MCCLDevCommRequirements:
         gin_exclusive_contexts: bool = False,
         gin_queue_depth: int = 0,
         world_gin_barrier_count: int = 0,
+        gin_strong_signals_required: bool = True,
     ) -> None:
         """
         Initializes MCCL device communicator requirements.
@@ -611,6 +612,8 @@ class MCCLDevCommRequirements:
             gin_exclusive_contexts: Use exclusive GIN contexts. Default: False.
             gin_queue_depth: GIN queue depth. Default: 0.
             world_gin_barrier_count: Number of world GIN barriers. Default: 0.
+            gin_strong_signals_required: Preserve strong semantics for legacy
+                GIN signal actions. Default: True.
         """
         # Initialize the low-level binding object
         self._reqs = _mccl_bindings.DevCommRequirements()
@@ -639,6 +642,7 @@ class MCCLDevCommRequirements:
         self.gin_exclusive_contexts = gin_exclusive_contexts
         self.gin_queue_depth = gin_queue_depth
         self.world_gin_barrier_count = world_gin_barrier_count
+        self.gin_strong_signals_required = gin_strong_signals_required
 
     @property
     def lsa_multimem(self) -> bool:
@@ -767,6 +771,15 @@ class MCCLDevCommRequirements:
         self._reqs.world_gin_barrier_count = value
 
     @property
+    def gin_strong_signals_required(self) -> bool:
+        """Require strong semantics for deprecated GIN signal actions."""
+        return bool(self._reqs.gin_strong_signals_required)
+
+    @gin_strong_signals_required.setter
+    def gin_strong_signals_required(self, value: bool) -> None:
+        self._reqs.gin_strong_signals_required = int(value)
+
+    @property
     def ptr(self) -> int:
         """
         Pointer to the underlying mcclDevCommRequirements_t structure.
@@ -815,6 +828,10 @@ class MCCLDevCommRequirements:
             parts.append(f"gin_queue_depth={self.gin_queue_depth}")
         if self.world_gin_barrier_count != 0:
             parts.append(f"world_gin_barrier_count={self.world_gin_barrier_count}")
+        if not self.gin_strong_signals_required:
+            parts.append(
+                f"gin_strong_signals_required={self.gin_strong_signals_required}"
+            )
 
         if parts:
             return f"<MCCLDevCommRequirements: {', '.join(parts)}>"
@@ -950,7 +967,7 @@ class Communicator:
 
         Notes:
             - This is a collective operation. All ranks must call this method.
-            - See [mcclCommInitRankScalable](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcomminitrankscalable) for when multiple unique_ids are used.
+            - See [mcclCommInitRankScalable](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcomminitrankscalable) for when multiple unique_ids are used.
         """
         comm = cls()
         comm.initialize(nranks, rank, unique_id, config)
@@ -996,7 +1013,7 @@ class Communicator:
               use ``init()`` instead.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcomminitall
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcomminitall
         """
         # Parse devices parameter
         if devices is None:
@@ -1116,7 +1133,7 @@ class Communicator:
             - There must not be any outstanding MCCL operations on the communicator to avoid deadlock.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommsplit
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommsplit
         """
         self._check_valid("split")
 
@@ -1158,7 +1175,7 @@ class Communicator:
             - With CommShrinkFlag.Abort: Automatically aborts outstanding operations; no resources shared with parent.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommshrink
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommshrink
         """
         self._check_valid("shrink")
         ranks_to_exclude = list(exclude_ranks) if exclude_ranks is not None else []
@@ -1274,7 +1291,7 @@ class Communicator:
             - Recommended pattern: Call ``finalize()`` then ``destroy()``.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommdestroy
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommdestroy
         """
         # Close all resources first (best-effort, ignore errors)
         self.close_all_resources()
@@ -1306,7 +1323,7 @@ class Communicator:
             - For more details, see the Fault Tolerance section in MCCL documentation.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommabort
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommabort
         """
         # Close all resources first (best-effort, ignore errors)
         self.close_all_resources()
@@ -1338,7 +1355,7 @@ class Communicator:
             - This is a collective operation that must be called by all ranks.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommfinalize
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommfinalize
         """
         if self._comm == 0:
             return
@@ -1429,7 +1446,7 @@ class Communicator:
             - ``McclInvalid``: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommcount
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommcount
         """
         self._check_valid("get nranks")
         if self._nranks is None:
@@ -1467,7 +1484,7 @@ class Communicator:
             - ``McclInvalid``: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommuserrank
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommuserrank
         """
         self._check_valid("get rank")
         if self._rank is None:
@@ -1522,7 +1539,7 @@ class Communicator:
             McclInvalid: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
         """
         self._check_valid("get nvml_dev")
         return self._get_comm_properties().nvml_dev
@@ -1541,7 +1558,7 @@ class Communicator:
             McclInvalid: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
         """
         self._check_valid("get device_api_support")
         return bool(self._get_comm_properties().device_api_support)
@@ -1560,7 +1577,7 @@ class Communicator:
             McclInvalid: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
         """
         self._check_valid("get multimem_support")
         return bool(self._get_comm_properties().multimem_support)
@@ -1580,7 +1597,7 @@ class Communicator:
             McclInvalid: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
         """
         self._check_valid("get gin_type")
         return McclGinType(self._get_comm_properties().gin_type)
@@ -1597,7 +1614,7 @@ class Communicator:
             McclInvalid: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
         """
         self._check_valid("get n_lsa_teams")
         return self._get_comm_properties().n_lsa_teams
@@ -1614,7 +1631,7 @@ class Communicator:
             McclInvalid: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
         """
         self._check_valid("get host_rma_support")
         return bool(self._get_comm_properties().host_rma_support)
@@ -1635,7 +1652,7 @@ class Communicator:
             McclInvalid: If communicator is not initialized.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
         """
         self._check_valid("get railed_gin_type")
         return McclGinType(self._get_comm_properties().railed_gin_type)
@@ -1853,7 +1870,7 @@ class Communicator:
             - In-place operation occurs when sendbuf and recvbuf resolve to the same device memory address.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclallreduce
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclallreduce
         """
         self._check_valid("allreduce")
 
@@ -1888,7 +1905,7 @@ class Communicator:
             - In-place operation occurs when sendbuf and recvbuf resolve to the same device memory address.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclbroadcast
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclbroadcast
         """
         self._check_valid("broadcast")
 
@@ -1958,8 +1975,8 @@ class Communicator:
             - In-place operation occurs when sendbuf and recvbuf resolve to the same device memory address.
 
         See Also:
-            - All-Reduce Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclallreduce
-            - Reduce Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclreduce
+            - All-Reduce Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclallreduce
+            - Reduce Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclreduce
         """
         self._check_valid("reduce")
 
@@ -2029,7 +2046,7 @@ class Communicator:
             - In-place operation occurs when sendbuf resolves to device memory address: recvbuf_address + rank*sendcount.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclallgather
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclallgather
         """
         self._check_valid("allgather")
 
@@ -2065,7 +2082,7 @@ class Communicator:
             - In-place operation occurs when recvbuf resolves to device memory address: sendbuf_address + rank*count.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclreducescatter
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclreducescatter
         """
         self._check_valid("reduce_scatter")
 
@@ -2123,7 +2140,7 @@ class Communicator:
             - Data sent to rank j is at sendbuf + j*count and data received from rank i is at recvbuf + i*count.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclalltoall
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclalltoall
         """
         self._check_valid("alltoall")
 
@@ -2194,8 +2211,8 @@ class Communicator:
             - In Gather Mode, in-place operation occurs when sendbuf resolves to device memory address: recvbuf_address + root*sendcount.
 
         See Also:
-            - AllGather Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclallgather
-            - Gather Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclgather
+            - AllGather Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclallgather
+            - Gather Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclgather
         """
         self._check_valid("gather")
 
@@ -2260,7 +2277,7 @@ class Communicator:
             - In-place operation occurs when recvbuf resolves to device memory address: sendbuf_address + root*count.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclscatter
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclscatter
         """
         self._check_valid("scatter")
 
@@ -2316,7 +2333,7 @@ class Communicator:
             - Buffer size is automatically derived from buffer count and dtype.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommregister
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommregister
         """
         self._check_valid("register_buffer")
 
@@ -2358,7 +2375,7 @@ class Communicator:
             - If called within a group, the handle value may not be filled until mcclGroupEnd() completes.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommwindowregister
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommwindowregister
         """
         self._check_valid("register_window")
 
@@ -2506,7 +2523,7 @@ class Communicator:
             - Device communicators are automatically destroyed on communicator cleanup
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
         """
         self._check_valid("create_dev_comm")
 
@@ -2573,7 +2590,7 @@ class Communicator:
             - Nothing can be assumed about completion or correctness of enqueued operations after an error.
 
         See Also:
-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommgetasyncerror
+            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommgetasyncerror
         """
         self._check_valid("get async error")
         return _mccl_bindings.comm_get_async_error(self._comm)

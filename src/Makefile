@@ -14,7 +14,7 @@ include ../makefiles/common.mk
 include ../makefiles/version.mk
 
 ##### src files
-INCEXPORTS  := mccl.h mccl_device.h atomic_ref_wa.h \
+INCEXPORTS  := mccl.h mccl_common.h mccl_device.h atomic_ref_wa.h \
 	$(patsubst include/%,%,$(wildcard include/mccl_device/*.h include/mccl_device/*/*.h include/mccl_device/*/*/*.h)) \
 	$(patsubst include/%,%,$(wildcard include/plugin/*.h include/plugin/*/*.h))
 
@@ -25,13 +25,14 @@ LIBSRCFILES := \
 	$(wildcard rma/*.cc) \
 	$(wildcard misc/*.cc) \
 	$(wildcard transport/*.cc) \
+	$(wildcard transport/net_ib/*.cc) \
 	$(wildcard transport/gdaki/*.cc) \
 	$(wildcard register/*.cc) \
 	$(wildcard plugin/*.cc) \
 	$(wildcard plugin/net/*.cc) \
 	$(wildcard plugin/tuner/*.cc) \
 	$(wildcard plugin/profiler/*.cc) \
-	$(wildcard plugin/env/*.cc) \
+	$(wildcard plugin/env/*.cc) $(wildcard plugin/rma/*.cc) \
 	$(wildcard mccl_device/*.cc) \
 	$(wildcard scheduler/*.cc) \
 	$(wildcard gin/*.cc) \
@@ -56,7 +57,7 @@ BINDIR := $(BUILDDIR)/bin
 ##### target files
 MUSARTLIB  ?= musart_static
 
-# Use compatibility shim only with static musart; see https://github.com/MooreThreads/mccl/issues/658
+# Use compatibility shim only with static musart
 ifeq ($(MUSARTLIB), musart_static)
 	LIBSRCFILES += enhcompat.cc
 endif
@@ -72,7 +73,36 @@ DEPFILES   := $(LIBOBJ:%.o=%.d) $(BINOBJ:%.o=%.d)
 LDFLAGS    += -L${MUSA_LIB} -lmusart -lpthread -lrt -ldl
 INCPLUGIN  := include/plugin
 
-DEVMANIFEST := $(BUILDDIR)/obj/device/manifest
+MCCL_DEVICE_ARCHS ?= mp_31 mp_32
+override MCCL_DEVICE_ARCHS := $(sort $(strip $(MCCL_DEVICE_ARCHS)))
+MCCL_SUPPORTED_DEVICE_ARCHS := mp_31 mp_32 mp_42 mp_43
+MCCL_UNKNOWN_DEVICE_ARCHS := $(filter-out $(MCCL_SUPPORTED_DEVICE_ARCHS),$(MCCL_DEVICE_ARCHS))
+ifneq ($(strip $(MCCL_UNKNOWN_DEVICE_ARCHS)),)
+$(error Unsupported MCCL_DEVICE_ARCHS: $(MCCL_UNKNOWN_DEVICE_ARCHS); supported values: $(MCCL_SUPPORTED_DEVICE_ARCHS))
+endif
+ifeq ($(strip $(MCCL_DEVICE_ARCHS)),)
+$(error MCCL_DEVICE_ARCHS must contain at least one architecture)
+endif
+
+MCCL_HOST_ARCH := $(firstword $(MCCL_DEVICE_ARCHS))
+DEVICE_ARCH_MANIFESTS := $(addsuffix /manifest,$(addprefix $(BUILDDIR)/obj/device/,$(MCCL_DEVICE_ARCHS)))
+DEVICE_GLUES := $(addsuffix /device_glue.o,$(addprefix $(BUILDDIR)/obj/device/,$(MCCL_DEVICE_ARCHS)))
+DEVICE_HOST_MANIFEST := $(BUILDDIR)/obj/device/$(MCCL_HOST_ARCH)/host_manifest
+comma := ,
+empty :=
+space := $(empty) $(empty)
+MCCL_DEVICE_ARCH_KEY := $(subst $(space),_,$(MCCL_DEVICE_ARCHS))
+DEVICE_STAGEDIR := $(BUILDDIR)/obj/device/stage-$(MCCL_DEVICE_ARCH_KEY)
+DEVICE_COMBINED_BUNDLE := $(DEVICE_STAGEDIR)/device_glue.musafb
+DEVICE_INSERT_HOST := $(DEVICE_STAGEDIR)/common.host_insert
+DEVMANIFEST := $(DEVICE_STAGEDIR)/manifest
+BUILD_ARCHS_FILE := $(BUILDDIR)/obj/device/build_archs
+DEVICE_BUNDLER_TARGETS := $(subst $(space),,$(foreach arch,$(MCCL_DEVICE_ARCHS),$(comma)musa-mtgpu-mt-musa--$(arch)))
+DEVICE_BUNDLER_TARGETS := host-x86_64-unknown-linux$(DEVICE_BUNDLER_TARGETS)
+DEVICE_BUNDLER_INPUTS := $(subst $(space),,$(foreach arch,$(MCCL_DEVICE_ARCHS),$(comma)$(BUILDDIR)/obj/device/$(arch)/device_glue.o))
+DEVICE_BUNDLER_INPUTS := /dev/null$(DEVICE_BUNDLER_INPUTS)
+DEVICE_INCFLAGS := -I./device -I. -I$(INCDIR) -I$(INCDIR)/mccl_device/gin/gdaki -Iinclude -Iinclude/plugin
+DEVICE_FATBIN_FLAGS := $(DEVICE_INCFLAGS) -mtgpu -c -fgpu-rdc --cuda-host-only -fPIC -g -pthread -std=c++17 -Xclang -fcuda-include-gpubinary
 
 # DOCA GPUNetIO definitions
 DOCA_HOME        ?= transport/gdaki/doca-gpunetio
@@ -94,10 +124,34 @@ staticlib : $(LIBDIR)/$(STATICLIBTARGET)
 
 binary : $(BINDIR)/$(BINNAME)
 
-$(DEVMANIFEST): ALWAYS_REBUILD $(INCTARGETS)
-	$(MAKE) -C ./device
+$(BUILDDIR)/obj/device/%/manifest: ALWAYS_REBUILD $(INCTARGETS)
+	$(MAKE) -C ./device all BUILDDIR=$(BUILDDIR) MCCL_DEVICE_ARCH=$* MCC_GENCODE="--cuda-gpu-arch=$*"
+
+$(BUILDDIR)/obj/device/%/device_glue.o: $(BUILDDIR)/obj/device/%/manifest
+	@test -f $@ || { echo "error: $@ was not produced by the device sub-make" >&2; exit 1; }
+
+$(BUILDDIR)/obj/device/%/host_manifest: $(BUILDDIR)/obj/device/%/manifest
+	@test -f $@ || { echo "error: $@ was not produced by the device sub-make" >&2; exit 1; }
+
+$(DEVICE_COMBINED_BUNDLE): $(DEVICE_GLUES)
+	@printf "Bundling   %-35s > %s\n" "$(MCCL_DEVICE_ARCHS)" $@
+	mkdir -p $(dir $@)
+	$(MUSA_HOME)/bin/clang-offload-bundler -type=o -bundle-align=4096 \
+		-targets=$(DEVICE_BUNDLER_TARGETS) \
+		-inputs=$(DEVICE_BUNDLER_INPUTS) \
+		-outputs=$@
+
+$(DEVICE_INSERT_HOST): device/common.cu $(DEVICE_COMBINED_BUNDLE) $(INCTARGETS)
+	@printf "Embedding  %-35s > %s\n" "$(MCCL_DEVICE_ARCHS)" $@
+	mkdir -p $(dir $@)
+	$(MCC) device/common.cu $(DEVICE_FATBIN_FLAGS) -Xclang $(DEVICE_COMBINED_BUNDLE) -o $@
+
+$(DEVMANIFEST): ALWAYS_REBUILD $(DEVICE_ARCH_MANIFESTS) $(DEVICE_HOST_MANIFEST) $(DEVICE_INSERT_HOST)
+	@cat $(DEVICE_HOST_MANIFEST) > $@
+	@echo $(DEVICE_INSERT_HOST) >> $@
 
 # Empty target to force rebuild
+.PHONY: ALWAYS_REBUILD
 ALWAYS_REBUILD:
 
 -include $(DEPFILES)
@@ -115,12 +169,16 @@ $(INCDIR)/mccl.h : mccl.h.in ../makefiles/version.mk
 	    -e "s/\$${mccl:Version}/$(MCCL_VERSION)/g" \
 	    $< > $@
 
-$(LIBDIR)/$(LIBTARGET): $(LIBOBJ) $(DEVMANIFEST)
+$(LIBDIR)/$(LIBTARGET): $(LIBOBJ) $(DEVMANIFEST) libmccl.map
 	@printf "Linking    %-35s > %s\n" $(LIBTARGET) $@
+	@rm -f $(BUILD_ARCHS_FILE)
 	mkdir -p $(LIBDIR)
-	$(CXX) $(CXXBINFLAGS) -shared -Wl,--no-as-needed -Wl,-soname,$(LIBSONAME) -o $@ $(LIBOBJ) $$(cat $(DEVMANIFEST)) $(LDFLAGS)
+	$(CXX) $(CXXBINFLAGS) -shared -Wl,--version-script=libmccl.map -Wl,--no-as-needed -Wl,-soname,$(LIBSONAME) -o $@ $(LIBOBJ) $$(cat $(DEVMANIFEST)) $(LDFLAGS)
 	ln -sf $(LIBSONAME) $(LIBDIR)/$(LIBNAME)
 	ln -sf $(LIBTARGET) $(LIBDIR)/$(LIBSONAME)
+	@mkdir -p $(dir $(BUILD_ARCHS_FILE))
+	@printf '%s\n' '$(MCCL_DEVICE_ARCHS)' > $(BUILD_ARCHS_FILE).tmp
+	@mv $(BUILD_ARCHS_FILE).tmp $(BUILD_ARCHS_FILE)
 
 $(LIBDIR)/$(STATICLIBTARGET): $(LIBOBJ) $(DEVMANIFEST)
 	@printf "Archiving  %-35s > %s\n" $(STATICLIBTARGET) $@

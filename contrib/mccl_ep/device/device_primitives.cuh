@@ -252,7 +252,7 @@ __device__ __forceinline__ int ld_acquire_sys_global(const int *ptr) {
 __device__ __forceinline__ uint64_t ld_acquire_sys_global(const uint64_t *ptr) {
     uint64_t ret = *reinterpret_cast<const volatile uint64_t*>(ptr);
 #if !MCCL_EP_DISABLE_SYS_SCOPE_FOR_PERF_TEST
-    __threadfence_system();
+    mccl::utility::fenceAcquireSystem();
 #endif
     return ret;
 }
@@ -422,17 +422,17 @@ __device__ __forceinline__ void st_na_relaxed(const int4 *ptr, int4 val) {
 
 __device__ __forceinline__ void st_na_release(const int *ptr, int val) {
     *reinterpret_cast<volatile int*>(const_cast<int*>(ptr)) = val;
-    __threadfence();
+    mccl::utility::fenceReleaseGpu();
 }
 
 __device__ __forceinline__ void st_na_release(const uint32_t *ptr, uint32_t val) {
     *reinterpret_cast<volatile uint32_t*>(const_cast<uint32_t*>(ptr)) = val;
-    __threadfence();
+    mccl::utility::fenceReleaseGpu();
 }
 
 __device__ __forceinline__ void st_na_release(const uint64_t *ptr, uint64_t val) {
     *reinterpret_cast<volatile uint64_t*>(const_cast<uint64_t*>(ptr)) = val;
-    __threadfence();
+    mccl::utility::fenceReleaseGpu();
 }
 
 template <typename dtype_t>
@@ -482,13 +482,13 @@ __device__ __forceinline__ void st_na_global(const int4 *ptr, const int4& value)
 //==============================================================================
 
 __device__ __forceinline__ int atomic_add_release_sys_global(const int* ptr, int value) {
-    __musa_fence_rel();
+    mccl::utility::fenceReleaseSystem();
     int ret = atomicAdd(const_cast<int*>(ptr), value);
     return ret;
 }
 
 __device__ __forceinline__ int atomic_add_release_global(const int* ptr, int value) {
-    __musa_fence_rel();
+    mccl::utility::fenceReleaseGpu();
     int ret = atomicAdd(const_cast<int*>(ptr), value);
     return ret;
 }

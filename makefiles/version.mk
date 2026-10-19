@@ -13,15 +13,15 @@
 ##### version
 
 MCCL_MAJOR   := 2
-MCCL_MINOR   := 30
-MCCL_PATCH   := 4
-MCCL_SUFFIX  := dev
-# PRE means not fully feature-aligned, only API-aligned.
+MCCL_MINOR   := 32
+MCCL_PATCH   := 3
+MCCL_SUFFIX  :=
+# Empty suffix for the MCCL 2.32.3 release.
 
 PKG_REVISION := 1
 # inner release version
 RELEASE_MCCL_MAJOR   := 2
-RELEASE_MCCL_MINOR   := 5
+RELEASE_MCCL_MINOR   := 6
 RELEASE_MCCL_PATCH   := 0
 RELEASE_MCCL_SUFFIX  :=
 RELEASE_PKG_REVISION :=

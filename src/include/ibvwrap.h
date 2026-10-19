@@ -60,7 +60,9 @@ mcclResult_t wrap_ibv_destroy_cq(struct ibv_cq *cq);
 static inline mcclResult_t wrap_ibv_poll_cq(struct ibv_cq *cq, int num_entries, struct ibv_wc *wc, int* num_done) {
   int done = cq->context->ops.poll_cq(cq, num_entries, wc); /*returns the number of wcs or 0 on success, a negative number otherwise*/
   if (done < 0) {
-    WARN("Call to ibv_poll_cq() returned %d", done);
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_IB_VERBS,
+                     "ibv_poll_cq failed rc=%d requested=%d cq=%p",
+                     done, num_entries, cq);
     return mcclSystemError;
   }
   *num_done = done;

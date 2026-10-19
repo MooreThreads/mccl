@@ -65,6 +65,7 @@ struct mcclSymkDevComm {
 struct mcclSymkState {
   bool initialized;
   bool ginNativeReady;
+  int ginBlocks; // Actual scratch allocation ceiling for Host GIN dispatch.
   struct mcclSymkDevComm kcomm;
 };
 

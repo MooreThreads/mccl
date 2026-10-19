@@ -48,6 +48,7 @@
 #include <musa/atomic>
 #include <math.h>
 
+#include "mccl_device/utility.h"
 #include "../common/doca_gpunetio_verbs_dev.h"
 
 #if __MUSA_ARCH__ >= 710
@@ -243,15 +244,12 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_fence_acquire() {
     else
         asm volatile("fence.acquire.sys;");
 #else
-    // fence.acquire is not available in MTX. Emulate that with ld.acquire.
-    // uint32_t dummy;
-    // const uint32_t val = 0;
     if (sync_scope == DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA)
-        __threadfence_block();  /*asm volatile("ld.acquire.cta.b32 %0, [%1];" : : "r"(val), "l"(&dummy));*/
+        __threadfence_block();
     else if (sync_scope == DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU)
-        __musa_fence_acq(); /*asm volatile("ld.acquire.gpu.b32 %0, [%1];" : : "r"(val), "l"(&dummy));*/
+        mccl::utility::fenceAcquireGpu();
     else
-        __musa_fence_acq(); /*asm volatile("ld.acquire.sys.b32 %0, [%1];" : : "r"(val), "l"(&dummy));*/
+        mccl::utility::fenceAcquireSystem();
 #endif
 }
 
@@ -265,15 +263,14 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_fence_release() {
     else
         asm volatile("fence.release.sys;");
 #else
-    // fence.release is not available in MTX. Emulate that with st.release.
-    // uint32_t dummy;
-    // const uint32_t val = 0;
     if (sync_scope == DOCA_GPUNETIO_VERBS_SYNC_SCOPE_CTA)
-        __threadfence_block(); /* replace asm volatile("st.release.cta.u32 [%0], %1;" : : "l"(&dummy), "r"(val));*/
+        __threadfence_block();
+#if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 320
     else if (sync_scope == DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU)
-        __threadfence_system(); /* replace asm volatile("st.release.gpu.u32 [%0], %1;" : : "l"(&dummy), "r"(val));*/
+        mccl::utility::fenceReleaseGpu();
+#endif
     else
-        __threadfence_system(); /* replace asm volatile("st.release.sys.u32 [%0], %1;" : : "l"(&dummy), "r"(val));*/
+        mccl::utility::fenceReleaseSystem();
 #endif
 }
 
@@ -281,29 +278,21 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_fence_release() {
 template <enum doca_gpu_dev_verbs_sync_scope sync_scope>
 __device__ static __forceinline__ void doca_gpu_dev_verbs_async_store_release(uint32_t *ptr,
                                                                               uint32_t val) {
-    if (sync_scope == DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU) {
-        /* replace asm volatile("st.async.mmio.release.gpu.b32 [%0], %1;" : : "l"(ptr), "r"(val));*/
-        __threadfence();
-        volatile_store(val, ptr);
-    } else {
-        /* replace asm volatile("st.async.mmio.release.sys.global.b32 [%0], %1;" : : "l"(ptr), "r"(val));*/
-        __threadfence_system();
-        volatile_store(val, ptr);
-    }
+    if (sync_scope == DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU)
+        mccl::utility::fenceReleaseGpu();
+    else
+        mccl::utility::fenceReleaseSystem();
+    volatile_store(val, ptr);
 }
 
 template <enum doca_gpu_dev_verbs_sync_scope sync_scope>
 __device__ static __forceinline__ void doca_gpu_dev_verbs_async_store_release(uint64_t *ptr,
                                                                               uint64_t val) {
-    if (sync_scope == DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU) {
-        /* replace asm volatile("st.async.mmio.release.gpu.global.b64 [%0], %1;" : : "l"(ptr), "l"(val));*/
-        __threadfence();
-        volatile_store(val, ptr);
-    } else {
-        /* replace asm volatile("st.async.mmio.release.sys.global.b64 [%0], %1;" : : "l"(ptr), "l"(val));*/
-        __threadfence_system();
-        volatile_store(val, ptr);
-    }
+    if (sync_scope == DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU)
+        mccl::utility::fenceReleaseGpu();
+    else
+        mccl::utility::fenceReleaseSystem();
+    volatile_store(val, ptr);
 }
 #endif
 

@@ -167,7 +167,8 @@ struct doca_gpu_dev_verbs_cq {
 
 struct doca_gpu_dev_verbs_qp {
     uint64_t sq_rsvd_index;        ///< All WQE slots prior to this index are reserved
-    uint64_t sq_ready_index;       ///< All WQE slots prior to this index are ready
+    uint64_t sq_ready_index;       /**< All WQE slots prior to this index are ready. Ring-only
+                                    *   submission also advances this index only after the UAR write. */
     uint64_t sq_wqe_pi;            /**< tbd */
     uint32_t sq_num;               /**< SQ num */
     uint32_t sq_num_shift8;        /**< SQ num << 8 */

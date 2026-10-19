@@ -70,8 +70,9 @@ mcclResult_t mcclMnmtlCheck(struct mcclComm* comm) {
     mcclResult_t ret = mcclMuMemAlloc(&ptr, &handle, MU_MEM_HANDLE_TYPE_FABRIC, MUSA_IPC_MIN);
     if (ret != mcclSuccess) {
       // Return an error if this is a MNMTL capable system but FABRIC handles are not supported
-      WARN("MNMTL (cliqueSize %d) is available but not working on this system. Check the IMEX channel configuration (/dev/moore threads-caps-imex-channels). Set MCCL_MNMTL_ENABLE=0 to ignore this issue.",
-           comm->clique.size);
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_MUSA_RUNTIME,
+                       "MNMTL FABRIC allocation failed clique_size=%d clique_id=%x rank=%d size=%zu result=%d",
+                       comm->clique.size, comm->clique.id, comm->rank, (size_t)MUSA_IPC_MIN, ret);
       return mcclSystemError;
     }
     err = MUPFN(muMemExportToShareableHandle(&muDesc, handle, MU_MEM_HANDLE_TYPE_FABRIC, 0));
@@ -81,8 +82,9 @@ mcclResult_t mcclMnmtlCheck(struct mcclComm* comm) {
       (void) pfn_muGetErrorString(err, &errStr);
       MCCLCHECK(mcclMuMemFree(ptr));
       // Return an error if this is a MNMTL capable system but it's not working
-      WARN("MNMTL (cliqueSize %d) is available but not working on this system. Check the IMEX configuration (moore threads-imex-ctl -N). Set MCCL_MNMTL_ENABLE=0 to ignore this issue.",
-          comm->clique.size);
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_MUSA_RUNTIME,
+                       "MNMTL FABRIC handle exchange failed clique_size=%d clique_id=%x rank=%d result=%d error=%s",
+                       comm->clique.size, comm->clique.id, comm->rank, err, errStr);
       return mcclSystemError;
     }
     MCCLCHECK(mcclMuMemFree(ptr));

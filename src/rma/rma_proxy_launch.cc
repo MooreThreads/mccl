@@ -108,11 +108,13 @@ static mcclResult_t mcclRmaProxyWaitDescFromTask(struct mcclComm* comm,
     desc->waitSignal.waitSignals = task->nsignals;
   } else {
     desc->opSeq = 1;
-    desc->waitSignal.waitPeers = task->peers;
-    desc->waitSignal.waitSignals = task->nsignals;
+    // Task arrays belong to memScoped and are recycled after GroupEnd.
+    // A captured descriptor must own its arrays for the graph's lifetime.
+    MCCLCHECKGOTO(mcclCalloc(&desc->waitSignal.waitPeers, task->npeers), ret, fail);
+    MCCLCHECKGOTO(mcclCalloc(&desc->waitSignal.waitSignals, task->npeers), ret, fail);
+    memcpy(desc->waitSignal.waitPeers, task->peers, task->npeers * sizeof(int));
+    memcpy(desc->waitSignal.waitSignals, task->nsignals, task->npeers * sizeof(int));
     desc->waitSignal.needFlush = (rmaProxyCtx->cpuAccessSignalsGdrHandle == NULL);
-    task->peers = nullptr;
-    task->nsignals = nullptr;
     MCCLCHECKGOTO(allocMemCPUAccessible(&desc->readySeq, &desc->readySeqDev, 1, 0,
                                         &desc->readySeqGdrHandle), ret, fail);
     MCCLCHECKGOTO(allocMemCPUAccessible(&desc->doneSeq, &desc->doneSeqDev, 1, 0,
@@ -122,6 +124,10 @@ static mcclResult_t mcclRmaProxyWaitDescFromTask(struct mcclComm* comm,
 exit:
   return ret;
 fail:
+  free(desc->waitSignal.waitPeers);
+  free(desc->waitSignal.waitSignals);
+  desc->waitSignal.waitPeers = nullptr;
+  desc->waitSignal.waitSignals = nullptr;
   if (desc->readySeq) freeMemCPUAccessible(desc->readySeq, desc->readySeqGdrHandle);
   goto exit;
 }
@@ -202,8 +208,8 @@ mcclResult_t mcclRmaProxyPutLaunch(struct mcclComm* comm, struct mcclKernelPlan*
     if (!persistent) {
       while (mcclRmaProxyCircularBufFull(rmaProxyCtx, peer)) {
         if (batchIdx > 0) {
-          MUCHECKGOTO(muStreamBatchMemOp(stream, batchIdx, batchParams, 0), ret, fail);
-          MUCHECKGOTO(muStreamBatchMemOp(stream, batchIdx, batchParams + nRmaTasksProxy, 0), ret, fail);
+          MCCLCHECKGOTO(mcclMusaStreamBatchMemOp(stream, batchIdx, batchParams), ret, fail);
+          MCCLCHECKGOTO(mcclMusaStreamBatchMemOp(stream, batchIdx, batchParams + nRmaTasksProxy), ret, fail);
           batchIdx = 0;
         }
         std::this_thread::yield();
@@ -245,10 +251,10 @@ mcclResult_t mcclRmaProxyPutLaunch(struct mcclComm* comm, struct mcclKernelPlan*
   }
 
   if (batchIdx == nRmaTasksProxy) {
-    MUCHECKGOTO(muStreamBatchMemOp(stream, opsPerTask * nRmaTasksProxy, batchParams, 0), ret, fail);
+    MCCLCHECKGOTO(mcclMusaStreamBatchMemOp(stream, opsPerTask * nRmaTasksProxy, batchParams), ret, fail);
   } else if (batchIdx > 0) {
-    MUCHECKGOTO(muStreamBatchMemOp(stream, batchIdx, batchParams, 0), ret, fail);
-    MUCHECKGOTO(muStreamBatchMemOp(stream, batchIdx, batchParams + nRmaTasksProxy, 0), ret, fail);
+    MCCLCHECKGOTO(mcclMusaStreamBatchMemOp(stream, batchIdx, batchParams), ret, fail);
+    MCCLCHECKGOTO(mcclMusaStreamBatchMemOp(stream, batchIdx, batchParams + nRmaTasksProxy), ret, fail);
   }
 exit:
   free(batchParams);
@@ -293,7 +299,7 @@ mcclResult_t mcclRmaProxyWaitLaunch(struct mcclComm* comm, struct mcclKernelPlan
         batchParams[opIdx].waitValue.flags = MU_STREAM_WAIT_VALUE_GEQ;
         opIdx++;
       }
-      MUCHECKGOTO(muStreamBatchMemOp(stream, opIdx, batchParams, 0), ret, fail);
+      MCCLCHECKGOTO(mcclMusaStreamBatchMemOp(stream, opIdx, batchParams), ret, fail);
     } else {
       MCCLCHECKGOTO(mcclCalloc(&batchParams, 3), ret, fail);
       MCCLCHECKGOTO(mcclCalloc(&desc, 1), ret, fail);
@@ -319,7 +325,7 @@ mcclResult_t mcclRmaProxyWaitLaunch(struct mcclComm* comm, struct mcclKernelPlan
 
       MCCLCHECKGOTO(mcclRmaProxyEnqueuePersistentDesc(rmaProxyCtx, comm->rank, desc), ret, fail);
       desc = nullptr;
-      MUCHECKGOTO(muStreamBatchMemOp(stream, opIdx, batchParams, 0), ret, fail);
+      MCCLCHECKGOTO(mcclMusaStreamBatchMemOp(stream, opIdx, batchParams), ret, fail);
     }
   }
 

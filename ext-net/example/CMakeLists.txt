@@ -28,7 +28,7 @@ target_include_directories(host_only_net PRIVATE
 )
 
 # make temp directory
-set(TEMP_DIR "${CMAKE_BINARY_DIR}/temp_net")
+set(TEMP_DIR "${CMAKE_BINARY_DIR}/temp_net/${MCCL_ARCH_KEY}")
 if(NOT EXISTS ${TEMP_DIR})
     file(MAKE_DIRECTORY ${TEMP_DIR})
 endif()
@@ -39,8 +39,8 @@ file(WRITE ${TEMP_DIR}/gen_all_in_one_device.cmake
 "
 execute_process(
   COMMAND ${MTCC_LLD} -flavor gnu --no-undefined
-  -plugin /usr/local/musa/lib/LLVMgold.so 
-  -plugin-opt=mcpu=${MUSA_ARCHS} 
+  -plugin ${MUSA_LLVMGOLD}
+  -plugin-opt=mcpu=${MUSA_PRIMARY_ARCH}
   -plugin-opt=O3
   -error-limit=0
   \${OBJECTS}

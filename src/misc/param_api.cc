@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-static inline mcclParamRegistry::mapEntry* unwrap(mcclParamHandle_t* handle) {
+static inline mcclParamRegistry::mapEntry* unwrap(mcclParamHandle_t handle) {
   return reinterpret_cast<mcclParamRegistry::mapEntry*>(handle);
 }
 
@@ -54,7 +54,7 @@ static bool mcclParamApiDumpAllEnabled() {
          mccl::param::utils::iequals(value, "all") || mccl::param::utils::iequals(value, "on");
 }
 
-static mcclResult_t mcclParamReadI64(mcclParamHandle_t* handle, int64_t* out) {
+static mcclResult_t mcclParamReadI64(mcclParamHandle_t handle, int64_t* out) {
   if (!handle || !out) return mcclInvalidArgument;
   int len = 0;
   auto* entry = unwrap(handle);
@@ -66,7 +66,7 @@ static mcclResult_t mcclParamReadI64(mcclParamHandle_t* handle, int64_t* out) {
 }
 
 template <typename T>
-static mcclResult_t mcclParamNarrowIntegral(mcclParamHandle_t* handle, T* out) {
+static mcclResult_t mcclParamNarrowIntegral(mcclParamHandle_t handle, T* out) {
   if (!out) return mcclInvalidArgument;
   int64_t value = 0;
   mcclResult_t ret = mcclParamReadI64(handle, &value);
@@ -80,7 +80,7 @@ static mcclResult_t mcclParamNarrowIntegral(mcclParamHandle_t* handle, T* out) {
 }
 
 template <>
-mcclResult_t mcclParamNarrowIntegral<uint64_t>(mcclParamHandle_t* handle, uint64_t* out) {
+mcclResult_t mcclParamNarrowIntegral<uint64_t>(mcclParamHandle_t handle, uint64_t* out) {
   if (!out) return mcclInvalidArgument;
   int64_t value = 0;
   mcclResult_t ret = mcclParamReadI64(handle, &value);
@@ -90,18 +90,18 @@ mcclResult_t mcclParamNarrowIntegral<uint64_t>(mcclParamHandle_t* handle, uint64
   return mcclSuccess;
 }
 
-MCCL_API(mcclResult_t, mcclParamBind, mcclParamHandle_t** out, const char* key);
-mcclResult_t mcclParamBind(mcclParamHandle_t** out, const char* key) {
+MCCL_API(mcclResult_t, mcclParamBind, mcclParamHandle_t* out, const char* key);
+mcclResult_t mcclParamBind(mcclParamHandle_t* out, const char* key) {
   if (!out || !key) return mcclInvalidArgument;
   auto* entry = mcclParamRegistry::find(key);
   if (!entry) return mcclInvalidArgument;
-  *out = reinterpret_cast<mcclParamHandle_t*>(entry);
+  *out = reinterpret_cast<mcclParamHandle_t>(entry);
   return mcclSuccess;
 }
 
 #define MCCL_PARAM_DEFINE_TYPED_GETTER(suffix, ctype) \
-  MCCL_API(mcclResult_t, mcclParamGet##suffix, mcclParamHandle_t* h, ctype* out); \
-  mcclResult_t mcclParamGet##suffix(mcclParamHandle_t* h, ctype* out) { \
+  MCCL_API(mcclResult_t, mcclParamGet##suffix, mcclParamHandle_t h, ctype* out); \
+  mcclResult_t mcclParamGet##suffix(mcclParamHandle_t h, ctype* out) { \
     if (!out) return mcclInvalidArgument; \
     return mcclParamNarrowIntegral(h, out); \
   }
@@ -117,8 +117,8 @@ MCCL_PARAM_DEFINE_TYPED_GETTER(U64, uint64_t)
 
 #undef MCCL_PARAM_DEFINE_TYPED_GETTER
 
-MCCL_API(mcclResult_t, mcclParamGetStr, mcclParamHandle_t* h, const char** out);
-mcclResult_t mcclParamGetStr(mcclParamHandle_t* h, const char** out) {
+MCCL_API(mcclResult_t, mcclParamGetStr, mcclParamHandle_t h, const char** out);
+mcclResult_t mcclParamGetStr(mcclParamHandle_t h, const char** out) {
   if (!out || !h) return mcclInvalidArgument;
   auto* entry = unwrap(h);
   if (entry->info.typeId != MCCL_PARAM_TYPE_CSTR) return mcclInvalidArgument;
@@ -126,8 +126,8 @@ mcclResult_t mcclParamGetStr(mcclParamHandle_t* h, const char** out) {
   return mcclSuccess;
 }
 
-MCCL_API(mcclResult_t, mcclParamGet, mcclParamHandle_t* h, void* out, int maxLen, int* len);
-mcclResult_t mcclParamGet(mcclParamHandle_t* h, void* out, int maxLen, int* len) {
+MCCL_API(mcclResult_t, mcclParamGet, mcclParamHandle_t h, void* out, int maxLen, int* len);
+mcclResult_t mcclParamGet(mcclParamHandle_t h, void* out, int maxLen, int* len) {
   if (!h || !out || !len || maxLen < 0) return mcclInvalidArgument;
   return unwrap(h)->param->getRawData(out, maxLen, len);
 }

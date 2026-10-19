@@ -26,8 +26,16 @@ COMMON_SRC = ../../common/src
 INCLUDES += -I$(COMMON_INC)
 
 # Source files
-SOURCES = main.cc $(COMMON_SRC)/utils.cc
-OBJECTS = $(SOURCES:.cc=.o)
+SOURCES = main.cc
+ifeq ($(MPI),1)
+OBJ_SUFFIX = .mpi
+else
+OBJ_SUFFIX = .thr
+endif
+
+MAIN_OBJ = main$(OBJ_SUFFIX).o
+UTILS_OBJ = utils$(OBJ_SUFFIX).o
+OBJECTS = $(MAIN_OBJ) $(UTILS_OBJ)
 
 # Default target
 all: $(TARGET)
@@ -42,7 +50,17 @@ endif
 	@echo "Built target $@"
 
 # Compile source files
-%.o: %.cc
+# Compile the shared example utilities inside this example directory. A
+# single common/src/utils.o would be rebuilt concurrently by every category
+# when the top-level examples Makefile runs with -j.
+$(UTILS_OBJ): $(COMMON_SRC)/utils.cc
+ifeq ($(MPI),1)
+	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
+else
+	$(CXX) $(CXXBINFLAGS) $(INCLUDES) -c $< -o $@
+endif
+
+$(MAIN_OBJ): main.cc
 ifeq ($(MPI),1)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 else

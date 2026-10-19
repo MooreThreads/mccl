@@ -19,9 +19,7 @@
 #include "primitives.cuh"
 #include "gin_scratch__types.h"
 
-// Native MUSA GIN rail-ring. S5000 has no multimem interface, so this path
-// uses ordinary symmetric-window puts and leaves multimem as an explicit
-// fallback in the non-GIN kernels.
+// NCCL's hierarchical rail-ring semantics, using PH1 P2P local distribution.
 __device__ __forceinline__ void mcclSymkRun_AllGather_RailRing_LsaSTMC(mcclSymkDevWorkArgs const* args) {
   mcclCoopCta cta;
   mcclSymkArgsHandler handler{args};
@@ -33,52 +31,46 @@ __device__ __forceinline__ void mcclSymkRun_AllGather_RailRing_LsaSTMC(mcclSymkD
   int prevPeer = (rail.rank + rail.nRanks - 1) % rail.nRanks;
   uint64_t* localSignalPtr = gin.getSignalShadowPtr(railSignals + prevPeer);
   uint64_t localSignalValue = *localSignalPtr;
-  constexpr int ringThreads = WARP_SIZE;
   constexpr int chunkSize = 16 << 10;
 
-  __shared__ mccl_mbarrier_t tmaBarrier;
-  __shared__ uint4 tmaPayload[1];
-  if (threadIdx.x == 0) mccl_mbarrier_init(&tmaBarrier, 1);
-  cta.sync();
-
   bar.sync(cta, musa::memory_order_acquire, mcclGinFenceLevel::Relaxed);
-  handler.forEachWork<char>([&] __device__(int, int, size_t nElts, size_t nAllElts,
+  handler.forEachWorkNoFusion<char>([&] __device__(size_t nElts, size_t nAllElts,
                                             mcclSymPtr<char> input, mcclSymPtr<char> output) {
-    // Exercise the native global->shared transaction on aligned input. The
-    // staged bytes are only a local prefetch; GIN continues to own transport.
-    if (threadIdx.x == 0 && mcclSymkTmaNativeSupported() && nElts >= 16 &&
-        (reinterpret_cast<uintptr_t>(input.localPtr()) & 15) == 0) {
-      mccl_cp_async_bulk_global_to_shared(tmaPayload, input.localPtr(), &tmaBarrier, 16);
-      mccl_mbarrier_token_t token = mccl_barrier_arrive1_tx_relaxed(&tmaBarrier, 16);
-      mccl_barrier_try_wait_token_relaxed(&tmaBarrier, token);
+    // ponytail: serialize rail transfer and local broadcast. PH1's deployed
+    // compiler lowers counted/named barriers to a whole-CTA barrier; restore
+    // overlapping warp groups only after subgroup synchronization is qualified.
+    int ownWorld = mcclTeamRankToWorld(handler.comm, rail, rail.rank);
+    for (size_t i = threadIdx.x; i < nElts; i += blockDim.x) {
+      char value = input.localPtr()[i];
+      for (int r = 0; r < mcclTeamLsa(handler.comm).nRanks; ++r)
+        output.lsaPtr(r)[ownWorld*nAllElts + i] = value;
     }
+    mccl::utility::fenceReleaseSystem();
     cta.sync();
-    if (threadIdx.x < ringThreads) {
-      mcclCoopWarpSpan warp0(0, 1, 0);
-      for (int step = 0; step < rail.nRanks - 1; ++step) {
-        int dataPeer = (rail.rank - step + rail.nRanks) % rail.nRanks;
-        int dataWorld = mcclTeamRankToWorld(handler.comm, rail, dataPeer);
-        size_t remaining = nElts;
-        size_t offset = 0;
-        while (remaining != 0) {
-          size_t bytes = min(remaining, size_t(chunkSize));
-          if (dataPeer != rail.rank) {
-            gin.waitSignal(warp0, railSignals + prevPeer, localSignalValue + 1, 32);
-            ++localSignalValue;
-          }
-          mcclSymPtr<char> src = output + dataWorld*nAllElts + offset;
-          if (dataPeer == rail.rank) src = input + offset;
-          gin.put(rail, nextPeer, output + dataWorld*nAllElts + offset, src, bytes,
-                  mcclGin_SignalInc{railSignals + rail.rank}, mcclGin_None{}, warp0);
-          offset += bytes;
-          remaining -= bytes;
+    for (int step = 0; step < rail.nRanks - 1; ++step) {
+      int sendPeer = (rail.rank - step + rail.nRanks) % rail.nRanks;
+      int recvPeer = (sendPeer + rail.nRanks - 1) % rail.nRanks;
+      int sendWorld = mcclTeamRankToWorld(handler.comm, rail, sendPeer);
+      int recvWorld = mcclTeamRankToWorld(handler.comm, rail, recvPeer);
+      for (size_t offset = 0; offset < nElts; offset += chunkSize) {
+        size_t bytes = min(nElts - offset, size_t(chunkSize));
+        mcclSymPtr<char> src = output + sendWorld*nAllElts + offset;
+        if (sendPeer == rail.rank) src = input + offset;
+        gin.put(rail, nextPeer, output + sendWorld*nAllElts + offset, src, bytes,
+                mcclGin_SignalInc{railSignals + rail.rank}, mcclGin_None{}, cta);
+        gin.waitSignal(cta, railSignals + prevPeer, ++localSignalValue, 32);
+        for (size_t i = threadIdx.x; i < bytes; i += blockDim.x) {
+          char value = output.localPtr()[recvWorld*nAllElts + offset + i];
+          for (int r = 0; r < mcclTeamLsa(handler.comm).nRanks; ++r)
+            output.lsaPtr(r)[recvWorld*nAllElts + offset + i] = value;
         }
+        mccl::utility::fenceReleaseSystem();
+        cta.sync();
       }
-      gin.flush(warp0);
     }
+    gin.flush(cta);
   });
-
-  if (threadIdx.x == ringThreads) *localSignalPtr = localSignalValue;
+  if (threadIdx.x == 0) *localSignalPtr = localSignalValue;
   bar.sync(cta, musa::memory_order_release, mcclGinFenceLevel::Relaxed);
 }
 

@@ -113,8 +113,8 @@ cd 03_win_get_user_ptr && make
 
 ## References
 - [MCCL User Guide:
-  Examples](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/examples.html)
+  Examples](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/examples)
 - [MCCL API
-  Reference](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api.html)
+  Reference](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/)
 - [MUSA Programming
-  Guide](https://docs.mthreads.com/musa/musa-c-programming-guide/)
+  Guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide)

@@ -1,9 +1,4 @@
 /*************************************************************************
- * This file has been modified by Moore Threads Technology Co., Ltd.
- * Modifications for MCCL are Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
- ************************************************************************/
-
-/*************************************************************************
  * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -18,19 +13,24 @@
 
 struct mcclGinBarrierHandle {
   mcclGinSignal_t signal0;
-  mcclDevResourceHandle_t bufHandle;
+  mcclDevResourceHandle_t unused;
 };
 
 #ifdef __MUSACC__
-template<typename Coop>
+template <typename Coop, typename Gin>
 struct mcclGinBarrierSession_internal {
   Coop coop;
-  mcclGin net;
+  Gin net;
   mcclTeam team;
   mcclGinBarrierHandle handle;
   int index;
-  uint32_t epoch;
   mcclGinSignal_t signal;
+  // True when the fence covers every GIN context on the comm.
+  bool fenceAllContexts;
+
+  template <bool EnableTimeout>
+  MCCL_DEVICE_INLINE mcclResult_t syncInternal(Coop, musa::memory_order ord, mcclGinFenceLevel fence,
+                                               uint64_t timeoutCycles);
 };
 #endif
 

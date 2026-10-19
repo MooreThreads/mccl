@@ -10,7 +10,7 @@ For more information on MCCL usage, please refer to the [MCCL documentation](htt
 
 ## Build
 
-Note: the official and tested builds of MCCL can be downloaded from: https://developer.mthreads.com/mccl. You can skip the following build steps if you choose to use the official builds.
+Note: the official and tested builds of MCCL can be downloaded from: https://github.com/MooreThreads/mccl. You can skip the following build steps if you choose to use the official builds.
 
 To build the library :
 
@@ -62,11 +62,11 @@ $ ls build/pkg/txz/
 
 ## Tests
 
-Tests for MCCL are maintained separately at https://github.com/MooreThreads/mccl-tests.
+MCCL performance and correctness tests are maintained in the `tools/mccl-test`
+directory in this repository.
 
 ```shell
-$ git clone https://github.com/MooreThreads/mccl-tests.git
-$ cd mccl-tests
+$ cd tools/mccl-test
 $ make
 $ ./build/all_reduce_perf -b 8 -e 256M -f 2 -g <ngpus>
 ```

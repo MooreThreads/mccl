@@ -11,6 +11,7 @@
  *************************************************************************/
 
 #include "core.h"
+#include "mccl_device/host.h"
 #include "mccl_device/impl/lsa_barrier__funcs.h"
 
 MCCL_API(mcclResult_t, mcclLsaBarrierCreateRequirement, mcclTeam_t team, int nBarriers, mcclLsaBarrierHandle_t* outHandle, mcclDevResourceRequirements_t* outReq);

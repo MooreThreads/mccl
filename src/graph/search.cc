@@ -856,7 +856,9 @@ mcclResult_t mcclTopoGetChannelFromXml(struct mcclXmlNode *xmlChannel, int c, st
         if (MCCL_TOPO_ID(systemId, system->nodes[GPU].nodes[g].gpu.dev) == dev) rank = system->nodes[GPU].nodes[g].gpu.rank;
       }
       if (rank == -1) {
-        WARN("XML Import Channel : dev %ld not found.", dev);
+        MCCL_ERROR_EVENT(MCCL_DOMAIN_TOPOLOGY,
+                         "XML GPU mapping missing dev=%ld channel=%d visible_gpus=%d resolved_rank=%d",
+                         dev, c, ngpus, rank);
         return mcclSystemError;
       }
       intra[g++] = rank;
@@ -982,7 +984,7 @@ mcclResult_t mcclTopoDupChannels(struct mcclTopoGraph* graph, int ccMin, int ngp
 }
 
 // float speedArrayIntra[] = { 40.0, 30.0, 20.0, 18.0, 15.0, 12.0, 10.0, 9.0, 7.0, 6.0, 5.0, 4.0, 3.0 };
-float speedArrayIntra[] = { 53.0, 26.0, 12.0, 9.0, 7.0, 6.0, 5.0, 4.0, 3.0 };
+float speedArrayIntra[] = { 64.0, 53.0, 26.0, 12.0, 9.0, 7.0, 6.0, 5.0, 4.0, 3.0 };
 // float speedArrayInter[] = { 48.0, 30.0, 28.0, 24.0, 20.0, 18.0, 15.0, 12.0, 10.0, 9.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.4, 1.2, 0.24, 0.12 };
 float speedArrayInter[] = { 24.0, 9.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.4, 1.2, 0.24, 0.12 };
 #define NSPEEDSINTRA (sizeof(speedArrayIntra)/sizeof(float))

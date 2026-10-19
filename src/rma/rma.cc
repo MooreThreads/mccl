@@ -15,8 +15,60 @@
 #include "checks.h"
 #include "comm.h"
 #include "core.h"
+#include "rma_plugin.h"
+#include "gin/gin_host_proxy.h"
+#include "ce_coll.h"
+#include "dev_runtime.h"
+#include "sym_kernels.h"
+
+mcclResult_t mcclRmaBackendInit(struct mcclComm* comm) {
+  struct mcclRmaState* state = &comm->rmaState;
+  state->rmaPluginIndex = -1;
+  MCCLCHECK(mcclRmaPluginAcquire(comm->commHash, &state->rmaContext,
+                                 &state->rmaBackend, &state->rmaVersion,
+                                 &state->rmaPluginIndex));
+  if (state->rmaBackend != nullptr) MCCLCHECK(mcclGinProxyInit(comm));
+  return mcclSuccess;
+}
+
+mcclResult_t mcclRmaBackendInitFromParent(struct mcclComm* comm,
+                                           struct mcclComm* parent) {
+  comm->rmaState.rmaContext = parent->rmaState.rmaContext;
+  comm->rmaState.rmaBackend = parent->rmaState.rmaBackend;
+  comm->rmaState.rmaVersion = parent->rmaState.rmaVersion;
+  comm->rmaState.rmaPluginIndex = parent->rmaState.rmaPluginIndex;
+  return mcclSuccess;
+}
+
+mcclResult_t mcclRmaBackendFinalize(struct mcclComm* comm) {
+  struct mcclRmaState* state = &comm->rmaState;
+  MCCLCHECK(mcclRmaPluginRelease(state->rmaPluginIndex, state->rmaContext));
+  state->rmaContext = nullptr;
+  state->rmaBackend = nullptr;
+  state->rmaVersion = 0;
+  state->rmaPluginIndex = -1;
+  return mcclSuccess;
+}
+
+mcclResult_t mcclRmaCommFreeResources(struct mcclComm* comm) {
+  MCCLCHECK(mcclCeFinalize(comm));
+  if (!comm->symmetricSupport) return mcclSuccess;
+
+  // Resource windows may still own RMA registrations. Release every window
+  // consumer before destroying the proxy contexts/comms that own the MR/PD.
+  MCCLCHECK(mcclRmaCeFinalize(comm));
+  MCCLCHECK(mcclSymkFinalize(comm));
+  MCCLCHECK(mcclDevrFinalize(comm));
+  if (comm->rmaState.initialized) {
+    comm->rmaState.initialized = false;
+    MCCLCHECK(mcclRmaProxyFinalize(comm));
+  }
+  return mcclSuccess;
+}
 
 bool mcclRmaPeerToLsaRank(struct mcclComm* comm, int peer, int* lsaRank) {
+  // An explicitly selected RMA plugin owns Host RMA operations, including local peers.
+  if (mcclRmaPluginRequested()) return false;
   struct mcclDevrState* devr = &comm->devrState;
   for (int i = 0; i < devr->lsaSize; ++i) {
     if (devr->lsaRankList[i] == peer) {
@@ -30,7 +82,7 @@ bool mcclRmaPeerToLsaRank(struct mcclComm* comm, int peer, int* lsaRank) {
 mcclResult_t mcclRmaInitOnce(struct mcclComm* comm) {
   if (comm->rmaState.initialized) return mcclSuccess;
   MCCLCHECK(mcclRmaCeInit(comm));
-  if (comm->nNodes > 1) MCCLCHECK(mcclRmaProxyConnectOnce(comm));
+  if (comm->nNodes > 1 || mcclRmaPluginRequested()) MCCLCHECK(mcclRmaProxyConnectOnce(comm));
   comm->rmaState.initialized = true;
   return mcclSuccess;
 }
@@ -38,8 +90,10 @@ mcclResult_t mcclRmaInitOnce(struct mcclComm* comm) {
 mcclResult_t mcclRmaFinalize(struct mcclComm* comm) {
   if (comm != nullptr && comm->rmaState.initialized) {
     comm->rmaState.initialized = false;
-    MCCLCHECK(mcclRmaProxyFinalize(comm));
+    // CE signal windows can also be registered with the RMA plugin.
+    // Deregister them before closing the plugin's communicators and instance.
     MCCLCHECK(mcclRmaCeFinalize(comm));
+    MCCLCHECK(mcclRmaProxyFinalize(comm));
   }
   return mcclSuccess;
 }

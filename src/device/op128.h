@@ -286,7 +286,7 @@ template<> __device__ __forceinline__ void st_relaxed_gpu_global<0>(uintptr_t ad
   DEFINE_ld_st_gpu_relaxed__size(bytes, data_cxx_ty, data_mtx_ty, data_reg_ty) \
 
 // Single-byte types use 4-byte registers since there is no 1-byte register
-// character for asm blocks. See https://docs.mthreads.com/musa/inline-mtx-assembly/index.html#constraints
+// character for asm blocks. See https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide
 // TODO-ld_volatile & st_volatile shoud attention that 4bytes in type is not correct. We change from `uint32_t` to `uint8_t`
 // FIX_ME-Please change the MTX implementation for this usage.
 DEFINE_ld_st__size(1, uint8_t, b8, r)

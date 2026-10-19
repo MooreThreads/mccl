@@ -211,17 +211,16 @@ static mcclResult_t mcclNetPluginInit(struct mcclComm* comm, netPluginLib_t* plu
   if (pluginLib->mcclGinPluginState == mcclNetPluginStateInitReady && pluginLib->mcclGin) {
     if ((mcclParamGinType() == -1) && (pluginLib->mcclGin == (mcclGin_t *)-1)) {
       void* throwAwayContext = nullptr;
+      pluginLib->mcclGin = nullptr;
       if (mcclGinIbGdaki.init(&throwAwayContext, comm->commHash, mcclDebugLog) == mcclSuccess) {
         if (mcclGinIbGdaki.devices(&ndev) == mcclSuccess && ndev > 0) {
           pluginLib->mcclGin = &mcclGinIbGdaki;
         }
         mcclGinIbGdaki.finalize(throwAwayContext);
       }
-      else {
-        pluginLib->mcclGin = &mcclGinIbProxy;
-      }
     }
-    if (pluginLib->mcclGin->init(&comm->ginContext, comm->commHash, mcclDebugLog) != mcclSuccess) pluginLib->mcclGinPluginState = mcclNetPluginStateDisabled;
+    if (pluginLib->mcclGin == nullptr) pluginLib->mcclGinPluginState = mcclNetPluginStateDisabled;
+    else if (pluginLib->mcclGin->init(&comm->ginContext, comm->commHash, mcclDebugLog) != mcclSuccess) pluginLib->mcclGinPluginState = mcclNetPluginStateDisabled;
     else if (pluginLib->mcclGin->devices(&ndev) != mcclSuccess || ndev <= 0) pluginLib->mcclGinPluginState = mcclNetPluginStateDisabled;
     else {
       pluginLib->mcclGinPluginState = mcclNetPluginStateEnabled;
@@ -334,8 +333,6 @@ static void initPluginLibsOnceFunc() {
   netPluginLibs[pluginCounter].mcclGin = NULL;
   if (mcclParamGinType() == -1)
     netPluginLibs[pluginCounter].mcclGin = (mcclGin_t *)-1;
-  else if (mcclParamGinType() == MCCL_NET_DEVICE_GIN_PROXY)
-    netPluginLibs[pluginCounter].mcclGin = &mcclGinIbProxy;
   else if (mcclParamGinType() == MCCL_NET_DEVICE_GIN_GDAKI)
     netPluginLibs[pluginCounter].mcclGin = &mcclGinIbGdaki;
   netPluginLibs[pluginCounter].mcclNetPluginState = mcclNetPluginStateInitReady;

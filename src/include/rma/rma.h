@@ -53,10 +53,18 @@ enum {
 
 struct mcclRmaState {
   bool initialized;
+  void* rmaContext;
+  mcclRma_t* rmaBackend;
+  int rmaVersion;
+  int rmaPluginIndex;
   struct mcclRmaProxyState rmaProxyState;
   struct mcclRmaCeState rmaCeState;
 };
 
+mcclResult_t mcclRmaBackendInit(struct mcclComm* comm);
+mcclResult_t mcclRmaBackendInitFromParent(struct mcclComm* comm, struct mcclComm* parent);
+mcclResult_t mcclRmaBackendFinalize(struct mcclComm* comm);
+mcclResult_t mcclRmaCommFreeResources(struct mcclComm* comm);
 mcclResult_t mcclRmaInitOnce(struct mcclComm* comm);
 mcclResult_t mcclRmaFinalize(struct mcclComm* comm);
 mcclResult_t scheduleRmaTasksToPlan(struct mcclComm* comm, struct mcclKernelPlan* plan);

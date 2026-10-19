@@ -49,6 +49,12 @@ typedef struct mcclProfilerApiState {
   // Tracks the latest API event handles for p2p/collectives
   void* p2pApiEventHandle;
   void *collApiEventHandle;
+  // State used to correlate eBPF API begin/end probes without loading a profiler plugin.
+  uint64_t ebpfApiCommHash;
+  int ebpfApiRank;
+  uint64_t ebpfApiOpSeq;
+  int ebpfApiKind;
+  bool ebpfApiActive;
 } mcclProfilerApiState_t;
 
 extern __thread mcclProfilerApiState_t mcclProfilerApiState;

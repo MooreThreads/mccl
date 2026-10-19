@@ -116,7 +116,7 @@ DECLARE_MUSA_PFN_EXTERN(muGetErrorName, 6000);
 DECLARE_MUSA_PFN_EXTERN(muMemGetAddressRange, 3020);
 DECLARE_MUSA_PFN_EXTERN(muMemAlloc, 3020);
 DECLARE_MUSA_PFN_EXTERN(muMemFree, 3020);
-DECLARE_MUSA_PFN_EXTERN(muCtxCreate, 11040);
+DECLARE_MUSA_PFN_EXTERN(muCtxCreate, 3020);
 DECLARE_MUSA_PFN_EXTERN(muCtxDestroy, 4000);
 DECLARE_MUSA_PFN_EXTERN(muCtxGetCurrent, 4000);
 DECLARE_MUSA_PFN_EXTERN(muCtxSetCurrent, 4000);
@@ -179,6 +179,9 @@ DECLARE_MUSA_PFN_EXTERN(muMemoryTransferBatchAsync, 12000);
 #endif
 
 mcclResult_t mcclMusaLibraryInit(void);
+// Submit stream memory operations, adding explicit nodes during graph capture.
+mcclResult_t mcclMusaStreamBatchMemOp(musaStream_t stream, unsigned int count,
+                                    MUstreamBatchMemOpParams* params);
 
 extern int mcclMusaDriverVersionCache;
 extern bool mcclMusaLaunchBlocking; // initialized by mcclMusaLibraryInit()

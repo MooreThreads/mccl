@@ -57,7 +57,7 @@ def mem_alloc(size: int, device: McclDeviceSpec | None = None) -> Buffer:
         the Buffer object is garbage collected.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclmemalloc
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclmemalloc
     """
     device_id = get_device_id(device)
 
@@ -77,7 +77,7 @@ def mem_free(buf: Buffer) -> None:
         object is garbage collected.
 
     See Also:
-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclmemfree
+        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclmemfree
     """
     buf.close()
 

@@ -27,6 +27,9 @@ extern uint64_t mcclDebugMask;
 extern FILE *mcclDebugFile;
 
 void mcclDebugLog(mcclDebugLogLevel level, unsigned long flags, const char *filefunc, int line, const char *fmt, ...) __attribute__ ((format (printf, 5, 6)));
+void mcclDebugEvent(mcclLogEventSeverity severity, mcclErrorDomain domain,
+                    unsigned long flags, const char *filefunc, int line,
+                    const char *fmt, ...) __attribute__ ((format (printf, 6, 7)));
 extern __thread bool env_plugin_finalize;  // 用于避免 finalize 的时候调用 musa api
 
 // Let code temporarily downgrade WARN into INFO
@@ -35,6 +38,12 @@ extern char mcclLastError[];
 
 #define VERSION(...) mcclDebugLog(MCCL_LOG_VERSION, MCCL_ALL, __FILE__, __LINE__, __VA_ARGS__)
 #define WARN(...) mcclDebugLog(MCCL_LOG_WARN, MCCL_ALL, __FILE__, __LINE__, __VA_ARGS__)
+#define MCCL_ERROR_EVENT(DOMAIN, ...) \
+  mcclDebugEvent(MCCL_LOG_SEVERE, (DOMAIN), MCCL_ALL, __FILE__, __LINE__, __VA_ARGS__)
+#define MCCL_WARN_EVENT(DOMAIN, FLAGS, ...) \
+  mcclDebugEvent(MCCL_LOG_EVENT_WARN, (DOMAIN), (FLAGS), __FILE__, __LINE__, __VA_ARGS__)
+#define MCCL_FALLBACK_EVENT(DOMAIN, FLAGS, ...) \
+  mcclDebugEvent(MCCL_LOG_FALLBACK, (DOMAIN), (FLAGS), __FILE__, __LINE__, __VA_ARGS__)
 
 #define NOWARN(EXPR, FLAGS) \
   do { \

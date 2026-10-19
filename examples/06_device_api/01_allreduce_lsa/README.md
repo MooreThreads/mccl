@@ -184,7 +184,7 @@ All elements correctly sum to 6 (ranks 0-3)
 ### Issue: MCCL warning communicator does not support symmetric memory
 MCCL selects support for symmetric memory operations based on GPU connectivity.
 If the GPUs on a node are only connected through e.g. the inter-CPU link,
-symmetric memory will not be supported. **Solution:** Use `moore threads-smi` to
+symmetric memory will not be supported. **Solution:** Use `mthreads-gmi` to
 identify and select a subset of GPUs (e.g. via `MUSA_VISIBLE_DEVICES`) connected
 through MTlink or PCIe.
 

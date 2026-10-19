@@ -59,7 +59,7 @@ The current port was verified with:
 
 | Component | Version / Path |
 | --- | --- |
-| Host | `<username>@<host>` |
+| Host | Linux x86_64, 8 MT GPUs |
 | MUSA | `/usr/local/musa -> musa-5.1.0` |
 | `mcc` | `mcc version 5.1.0` |
 | MCCL | `libmccl.so.2.28.9`, reported by mccl4py as `MCCL version: 22809` |
@@ -77,11 +77,11 @@ the default `sudo su -` Python environment.
 From this directory:
 
 ```bash
-cd /path/to/mccl/bindings/mccl4py
+cd <path-to-mccl>/bindings/mccl4py
 
 export MUSA_HOME=/usr/local/musa
 export MUSA_PATH=$MUSA_HOME
-export MCCL_HOME=/path/to/mccl/build
+export MCCL_HOME=<path-to-mccl>/build
 export PATH=$MUSA_HOME/bin:$PATH
 export LD_LIBRARY_PATH=$MCCL_HOME/lib:$MUSA_HOME/lib:$MUSA_HOME/lib64:$LD_LIBRARY_PATH
 

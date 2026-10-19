@@ -25,7 +25,11 @@ function(create_device_host_libraries TARGET_NAME)
     set_target_properties(device_only${TARGET_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     set_target_properties(host_only${TARGET_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     
-    target_compile_options(device_only${TARGET_NAME} PRIVATE ${KERNEL_DEVICE_FLAGS})
+    # Auxiliary/example targets use one developer architecture. The MCCL
+    # library device build creates one target per architecture in
+    # src/device/CMakeLists.txt and adds its own --offload-arch flag.
+    list(GET MUSA_ARCHS 0 DEFAULT_MUSA_ARCH)
+    target_compile_options(device_only${TARGET_NAME} PRIVATE ${KERNEL_DEVICE_FLAGS} --offload-arch=${DEFAULT_MUSA_ARCH})
     target_compile_options(host_only${TARGET_NAME} PRIVATE ${KERNEL_HOST_FLAGS})
     
     message(STATUS "CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")

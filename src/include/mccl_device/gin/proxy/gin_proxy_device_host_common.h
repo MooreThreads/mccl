@@ -16,7 +16,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define MCCL_GIN_PROXY_VERSION 100
+#define MCCL_GIN_PROXY_VERSION 101
+
+// GFD completion IDs are 16 bits wide. A capacity of 1 << 16 provides the
+// complete uint16_t index range, 0..UINT16_MAX, without truncation.
+#define MCCL_GIN_PROXY_MAX_COMPLETION_INDICES (1 << 16)
 
 typedef enum {
   mcclGinProxyOpPut = 1 << 0,
@@ -26,9 +30,21 @@ typedef enum {
   mcclGinProxyOpWithSignalAdd = 1 << 4,
   mcclGinProxyOpGet = 1 << 5,
   mcclGinProxyOpFlush = 1 << 6,
+  // A VA signal is delivered by its own signal-only GFD: it carries a window
+  // handle/offset instead of a put, so it never sets the Put bit.
+  mcclGinProxyOpVASignal = 1 << 7,
+  // Records the caller's requested semantics. Absence means strong so every
+  // legacy GFD remains strong. Current MCCL backends execute both forms as
+  // strong, but retaining this bit avoids a future device/host ABI change.
+  mcclGinProxyOpWeakSignal = 1 << 8,
   mcclGinProxyOpBaseMask = mcclGinProxyOpPut | mcclGinProxyOpGet | mcclGinProxyOpFlush,
-  mcclGinProxyOpComplMask = ~(mcclGinProxyOpPut | mcclGinProxyOpGet | mcclGinProxyOpFlush),
+  mcclGinProxyOpSignalMask = mcclGinProxyOpWithSignalInc | mcclGinProxyOpWithSignalAdd,
 } mcclGinProxyOp_t;
+
+static_assert((mcclGinProxyOpWeakSignal & mcclGinProxyOpBaseMask) == 0,
+              "weak-signal bit must not overlap the proxy base operation mask");
+static_assert((mcclGinProxyOpWeakSignal & mcclGinProxyOpSignalMask) == 0,
+              "weak-signal bit must not overlap the proxy signal operation mask");
 
 static_assert(sizeof(void *) == sizeof(uint64_t) && sizeof(size_t) == sizeof(uint64_t),
               "The proxy code is built on the assumption that the pointer size is 64 bits and at "
@@ -42,7 +58,8 @@ typedef union {
   } __attribute__((packed)) flag;
   struct {
     uint64_t flag : 1;
-    uint64_t op : 6;
+    // was `op`: kept zero so a stale peer still reading op from here sees 0 and fails loudly
+    uint64_t resv : 6;
     uint64_t size : 57;
   } __attribute__((packed)) header;
   struct {
@@ -55,6 +72,19 @@ typedef union {
     uint64_t flag : 1;
     uint64_t srcHandle : 63;
   } __attribute__((packed)) srcHandle;
+  // A VA-signal-only GFD re-uses the src words to carry the signal's window
+  // handle and GIN-relative offset. A PUT targeting a VA signal is split into a
+  // data GFD (src words) plus a separate VA-signal GFD, so the two never clash.
+  struct {
+    // the last bit is the flag, so we support 63 bit VAs
+    uint64_t flag : 1;
+    uint64_t vaSignalOff : 63;
+  } __attribute__((packed)) vaSignalOff;
+  struct {
+    // the last bit is the flag, so we support 63 bit VAs
+    uint64_t flag : 1;
+    uint64_t vaSignalHandle : 63;
+  } __attribute__((packed)) vaSignalHandle;
   struct {
     uint8_t flag : 1;
     uint8_t resv : 7;
@@ -95,6 +125,14 @@ typedef union {
     uint16_t signalValLow2;
     uint32_t signalValHigh;
   } __attribute__((packed)) signalVal;
+  // op lives here rather than in the header so it can be wider than 6 bits
+  struct {
+    uint8_t flag : 1;
+    uint8_t resv : 7;
+    uint16_t op;
+    uint8_t resv2;
+    uint32_t resv3;
+  } __attribute__((packed)) headerExt;
 } mcclGinProxyQword_t;
 static_assert(sizeof(mcclGinProxyQword_t) == sizeof(uint64_t),
               "sizeof(mcclGinProxyQword_t) != sizeof(uint64_t)");
@@ -105,11 +143,13 @@ typedef enum {
   mcclGinProxyGfdInlineHigh = 2,
   mcclGinProxyGfdSrcOff = 1,
   mcclGinProxyGfdSrcHandle = 2,
+  mcclGinProxyGfdVASignalOff = 1,    // re-uses the src word
+  mcclGinProxyGfdVASignalHandle = 2, // re-uses the src word
   mcclGinProxyGfdDstOff = 3,
   mcclGinProxyGfdDstHandle = 4,
   mcclGinProxyGfdCompletion = 5,
   mcclGinProxyGfdSignalVal = 6,
-  mcclGinProxyGfdReserved = 7,
+  mcclGinProxyGfdHeaderExt = 7,
   mcclGinProxyGfdQwords = 8,
 } mcclGinProxyGfdQwordIdx_t;
 
@@ -129,6 +169,9 @@ typedef struct {
 
   uint64_t *counters;
   uint64_t *signals;
+  // Optimized policy bit copied from the per-collComm runtime capability.
+  // When set, any received signal implies all preceding puts are flushed.
+  uint8_t flushesAllPutsOnAnySignal;
 } mcclGinProxyGpuCtx_t;
 
 #endif

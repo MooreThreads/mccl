@@ -56,6 +56,9 @@ mcclResult_t mcclTopoGetXmlGraphFromFile(const char* xmlGraphFile, struct mcclXm
 
 /* Auto-detect functions */
 mcclResult_t mcclTopoFillGpu(struct mcclXml* xml, const char* busId, struct mcclXmlNode** gpuNode);
+mcclResult_t mcclTopoFillNetType(struct mcclXml* xml, const char* type, const char* pciPath,
+                                const char* netName, struct mcclXmlNode** netNode,
+                                struct mcclXmlNode* forceParent=NULL);
 mcclResult_t mcclTopoFillNet(struct mcclXml* xml, const char* pciPath, const char* netName, struct mcclXmlNode** netNode, struct mcclXmlNode* forceParent=NULL);
 
 /* Remove unneeded parts */

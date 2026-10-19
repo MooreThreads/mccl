@@ -17,10 +17,11 @@
 #include "../net_device.h"
 #include "../core.h"  // for mcclGin{Signal|Counter}_t
 
-#define MCCL_GIN_MAX_CONTEXTS 4
-#ifndef MCCL_GIN_MAX_CONNECTIONS
-#define MCCL_GIN_MAX_CONNECTIONS MCCL_GIN_MAX_CONTEXTS
-#endif
+// Physical GIN connections are bounded by the device communicator ABI.
+// Logical contexts are materialized per connection and are not bounded by
+// this constant.
+#define MCCL_GIN_MAX_CONNECTIONS 4
+#define MCCL_GIN_DEFAULT_CONTEXTS 4
 
 typedef struct mcclGinGpuCtx *mcclGinGpuCtx_t;
 typedef void *mcclGinWindow_t;

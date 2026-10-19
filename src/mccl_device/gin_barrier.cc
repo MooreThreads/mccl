@@ -11,6 +11,7 @@
  *************************************************************************/
 
 #include "core.h"
+#include "mccl_device/host.h"
 #include "mccl_device/impl/gin_barrier__funcs.h"
 
 MCCL_API(mcclResult_t, mcclGinBarrierCreateRequirement, mcclComm_t comm, mcclTeam_t team, int nBarriers, mcclGinBarrierHandle_t* outHandle, mcclDevResourceRequirements_t* outReq);

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "checks.h"
+#include "mccl_device/utility.h"
 #include "rma/rma_ce.h"
 
 // This is deliberately a single CTA: the CTA barrier makes the release point
@@ -18,10 +19,10 @@ __global__ void mcclRmaNcclOrderedPutKernel(volatile uint8_t* peerDst,
   for (size_t offset = threadIdx.x; offset < bytes; offset += blockDim.x) {
     peerDst[offset] = src[offset];
   }
-  // __threadfence_system only orders stores issued by the calling thread.
+  // Each release fence orders the stores issued by the calling thread.
   // Mirror NCCL postPeer: every producer thread fences its own peer stores
   // before the CTA leader publishes the connection step.
-  __threadfence_system();
+  mccl::utility::fenceReleaseSystemWithFlush();
   __syncthreads();
   if (threadIdx.x == 0) {
     // All producer fences completed before this release publication.
@@ -34,7 +35,7 @@ __global__ void mcclRmaNcclOrderedWaitKernel(const volatile uint64_t* signal,
   if (threadIdx.x == 0) {
     while (*signal < sequence) { }
     // Pair with the sender's system fence before downstream stream work.
-    __threadfence_system();
+    mccl::utility::fenceAcquireSystem();
   }
 }
 

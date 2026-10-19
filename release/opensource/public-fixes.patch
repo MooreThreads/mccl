@@ -1,0 +1,1208 @@
+diff --git a/README.md b/README.md
+index 1f60bdab..e79fc108 100644
+--- a/README.md
++++ b/README.md
+@@ -6,11 +6,11 @@ Optimized primitives for inter-GPU communication.
+ 
+ MCCL (pronounced "Miko") is a stand-alone library of standard communication routines for GPUs, implementing all-reduce, all-gather, reduce, broadcast, reduce-scatter, as well as any send/receive based communication pattern. It has been optimized to achieve high bandwidth on platforms using PCIe, MTLink, NVswitch, as well as networking using InfiniBand Verbs or TCP/IP sockets. MCCL supports an arbitrary number of GPUs installed in a single node or across multiple nodes, and can be used in either single- or multi-process (e.g., MPI) applications.
+ 
+-For more information on MCCL usage, please refer to the [MCCL documentation](https://docs.mthreads.com/deeplearning/sdk/mccl-developer-guide/index.html).
++For more information on MCCL usage, please refer to the [MCCL documentation](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/).
+ 
+ ## Build
+ 
+-Note: the official and tested builds of MCCL can be downloaded from: https://developer.mthreads.com/mccl. You can skip the following build steps if you choose to use the official builds.
++Note: the official and tested builds of MCCL can be downloaded from: https://github.com/MooreThreads/mccl. You can skip the following build steps if you choose to use the official builds.
+ 
+ To build the library :
+ 
+@@ -29,7 +29,7 @@ MCCL will be compiled and installed in `build/` unless `BUILDDIR` is set.
+ 
+ By default, MCCL is compiled for all supported architectures. To accelerate the compilation and reduce the binary size, consider redefining `MCC_GENCODE` (defined in `makefiles/common.mk`) to only include the architecture of the target platform :
+ ```shell
+-$ make -j src.build MCC_GENCODE="-gencode=arch=compute_70,code=sm_70"
++$ make -j src.build MCC_GENCODE="--cuda-gpu-arch=mp_31"
+ ```
+ 
+ ## Install
+@@ -62,11 +62,11 @@ $ ls build/pkg/txz/
+ 
+ ## Tests
+ 
+-Tests for MCCL are maintained separately at https://github.com/MooreThreads/mccl-tests.
++MCCL performance and correctness tests are maintained in the `tools/mccl-test`
++directory in this repository.
+ 
+ ```shell
+-$ git clone https://github.com/MooreThreads/mccl-tests.git
+-$ cd mccl-tests
++$ cd tools/mccl-test
+ $ make
+ $ ./build/all_reduce_perf -b 8 -e 256M -f 2 -g <ngpus>
+ ```
+diff --git a/bindings/mccl4py/README.md b/bindings/mccl4py/README.md
+index 26a474c8..a3ec6a0a 100644
+--- a/bindings/mccl4py/README.md
++++ b/bindings/mccl4py/README.md
+@@ -59,7 +59,7 @@ The current port was verified with:
+ 
+ | Component | Version / Path |
+ | --- | --- |
+-| Host | `mccxadmin@10.18.31.27` |
++| Host | Linux x86_64, 8 MT GPUs |
+ | MUSA | `/usr/local/musa -> musa-5.1.0` |
+ | `mcc` | `mcc version 5.1.0` |
+ | MCCL | `libmccl.so.2.28.9`, reported by mccl4py as `MCCL version: 22809` |
+@@ -77,11 +77,11 @@ the default `sudo su -` Python environment.
+ From this directory:
+ 
+ ```bash
+-cd /data/liam/dev/repo/mccl_update/mccl_mccl4py/bindings/mccl4py
++cd <path-to-mccl>/bindings/mccl4py
+ 
+ export MUSA_HOME=/usr/local/musa
+ export MUSA_PATH=$MUSA_HOME
+-export MCCL_HOME=/data/liam/dev/repo/mccl_update/mccl_mccl4py/build
++export MCCL_HOME=<path-to-mccl>/build
+ export PATH=$MUSA_HOME/bin:$PATH
+ export LD_LIBRARY_PATH=$MCCL_HOME/lib:$MUSA_HOME/lib:$MUSA_HOME/lib64:$LD_LIBRARY_PATH
+ 
+@@ -195,4 +195,4 @@ integration.
+ 
+ ## References
+ 
+-- [MCCL Repository](https://sh-code.mthreads.com/sw/mccl)
++- [MCCL Repository](https://github.com/MooreThreads/mccl)
+diff --git a/bindings/mccl4py/mccl4py/bindings/__init__.py b/bindings/mccl4py/mccl4py/bindings/__init__.py
+index 0302fb20..cc0dc56c 100644
+--- a/bindings/mccl4py/mccl4py/bindings/__init__.py
++++ b/bindings/mccl4py/mccl4py/bindings/__init__.py
+@@ -1 +1,5 @@
++#
++# Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++#
+ from .mccl import *
+diff --git a/bindings/mccl4py/mccl4py/core/buffer.py b/bindings/mccl4py/mccl4py/core/buffer.py
+index e2aef40a..c5e5f96d 100644
+--- a/bindings/mccl4py/mccl4py/core/buffer.py
++++ b/bindings/mccl4py/mccl4py/core/buffer.py
+@@ -57,7 +57,7 @@ def mem_alloc(size: int, device: McclDeviceSpec | None = None) -> Buffer:
+         the Buffer object is garbage collected.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclmemalloc
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclmemalloc
+     """
+     device_id = get_device_id(device)
+ 
+@@ -77,7 +77,7 @@ def mem_free(buf: Buffer) -> None:
+         object is garbage collected.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclmemfree
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclmemfree
+     """
+     buf.close()
+ 
+diff --git a/bindings/mccl4py/mccl4py/core/communicator.py b/bindings/mccl4py/mccl4py/core/communicator.py
+index 2300395c..5c5b9191 100644
+--- a/bindings/mccl4py/mccl4py/core/communicator.py
++++ b/bindings/mccl4py/mccl4py/core/communicator.py
+@@ -570,7 +570,7 @@ class MCCLDevCommRequirements:
+     All parameters can be set during initialization or modified via properties.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+     """
+ 
+     def __init__(
+@@ -967,7 +967,7 @@ class Communicator:
+ 
+         Notes:
+             - This is a collective operation. All ranks must call this method.
+-            - See [mcclCommInitRankScalable](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcomminitrankscalable) for when multiple unique_ids are used.
++            - See [mcclCommInitRankScalable](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcomminitrankscalable) for when multiple unique_ids are used.
+         """
+         comm = cls()
+         comm.initialize(nranks, rank, unique_id, config)
+@@ -1013,7 +1013,7 @@ class Communicator:
+               use ``init()`` instead.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcomminitall
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcomminitall
+         """
+         # Parse devices parameter
+         if devices is None:
+@@ -1133,7 +1133,7 @@ class Communicator:
+             - There must not be any outstanding MCCL operations on the communicator to avoid deadlock.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommsplit
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommsplit
+         """
+         self._check_valid("split")
+ 
+@@ -1175,7 +1175,7 @@ class Communicator:
+             - With CommShrinkFlag.Abort: Automatically aborts outstanding operations; no resources shared with parent.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommshrink
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommshrink
+         """
+         self._check_valid("shrink")
+         ranks_to_exclude = list(exclude_ranks) if exclude_ranks is not None else []
+@@ -1291,7 +1291,7 @@ class Communicator:
+             - Recommended pattern: Call ``finalize()`` then ``destroy()``.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommdestroy
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommdestroy
+         """
+         # Close all resources first (best-effort, ignore errors)
+         self.close_all_resources()
+@@ -1323,7 +1323,7 @@ class Communicator:
+             - For more details, see the Fault Tolerance section in MCCL documentation.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommabort
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommabort
+         """
+         # Close all resources first (best-effort, ignore errors)
+         self.close_all_resources()
+@@ -1355,7 +1355,7 @@ class Communicator:
+             - This is a collective operation that must be called by all ranks.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommfinalize
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommfinalize
+         """
+         if self._comm == 0:
+             return
+@@ -1446,7 +1446,7 @@ class Communicator:
+             - ``McclInvalid``: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommcount
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommcount
+         """
+         self._check_valid("get nranks")
+         if self._nranks is None:
+@@ -1484,7 +1484,7 @@ class Communicator:
+             - ``McclInvalid``: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommuserrank
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommuserrank
+         """
+         self._check_valid("get rank")
+         if self._rank is None:
+@@ -1539,7 +1539,7 @@ class Communicator:
+             McclInvalid: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+         """
+         self._check_valid("get nvml_dev")
+         return self._get_comm_properties().nvml_dev
+@@ -1558,7 +1558,7 @@ class Communicator:
+             McclInvalid: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+         """
+         self._check_valid("get device_api_support")
+         return bool(self._get_comm_properties().device_api_support)
+@@ -1577,7 +1577,7 @@ class Communicator:
+             McclInvalid: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+         """
+         self._check_valid("get multimem_support")
+         return bool(self._get_comm_properties().multimem_support)
+@@ -1597,7 +1597,7 @@ class Communicator:
+             McclInvalid: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+         """
+         self._check_valid("get gin_type")
+         return McclGinType(self._get_comm_properties().gin_type)
+@@ -1614,7 +1614,7 @@ class Communicator:
+             McclInvalid: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+         """
+         self._check_valid("get n_lsa_teams")
+         return self._get_comm_properties().n_lsa_teams
+@@ -1631,7 +1631,7 @@ class Communicator:
+             McclInvalid: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+         """
+         self._check_valid("get host_rma_support")
+         return bool(self._get_comm_properties().host_rma_support)
+@@ -1652,7 +1652,7 @@ class Communicator:
+             McclInvalid: If communicator is not initialized.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html#mcclcommproperties-t
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+         """
+         self._check_valid("get railed_gin_type")
+         return McclGinType(self._get_comm_properties().railed_gin_type)
+@@ -1870,7 +1870,7 @@ class Communicator:
+             - In-place operation occurs when sendbuf and recvbuf resolve to the same device memory address.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclallreduce
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclallreduce
+         """
+         self._check_valid("allreduce")
+ 
+@@ -1905,7 +1905,7 @@ class Communicator:
+             - In-place operation occurs when sendbuf and recvbuf resolve to the same device memory address.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclbroadcast
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclbroadcast
+         """
+         self._check_valid("broadcast")
+ 
+@@ -1975,8 +1975,8 @@ class Communicator:
+             - In-place operation occurs when sendbuf and recvbuf resolve to the same device memory address.
+ 
+         See Also:
+-            - All-Reduce Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclallreduce
+-            - Reduce Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclreduce
++            - All-Reduce Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclallreduce
++            - Reduce Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclreduce
+         """
+         self._check_valid("reduce")
+ 
+@@ -2046,7 +2046,7 @@ class Communicator:
+             - In-place operation occurs when sendbuf resolves to device memory address: recvbuf_address + rank*sendcount.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclallgather
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclallgather
+         """
+         self._check_valid("allgather")
+ 
+@@ -2082,7 +2082,7 @@ class Communicator:
+             - In-place operation occurs when recvbuf resolves to device memory address: sendbuf_address + rank*count.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclreducescatter
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclreducescatter
+         """
+         self._check_valid("reduce_scatter")
+ 
+@@ -2140,7 +2140,7 @@ class Communicator:
+             - Data sent to rank j is at sendbuf + j*count and data received from rank i is at recvbuf + i*count.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclalltoall
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclalltoall
+         """
+         self._check_valid("alltoall")
+ 
+@@ -2211,8 +2211,8 @@ class Communicator:
+             - In Gather Mode, in-place operation occurs when sendbuf resolves to device memory address: recvbuf_address + root*sendcount.
+ 
+         See Also:
+-            - AllGather Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclallgather
+-            - Gather Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclgather
++            - AllGather Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclallgather
++            - Gather Mode: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclgather
+         """
+         self._check_valid("gather")
+ 
+@@ -2277,7 +2277,7 @@ class Communicator:
+             - In-place operation occurs when recvbuf resolves to device memory address: sendbuf_address + root*count.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/colls.html#mcclscatter
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/colls.zh-CN#mcclscatter
+         """
+         self._check_valid("scatter")
+ 
+@@ -2333,7 +2333,7 @@ class Communicator:
+             - Buffer size is automatically derived from buffer count and dtype.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommregister
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommregister
+         """
+         self._check_valid("register_buffer")
+ 
+@@ -2375,7 +2375,7 @@ class Communicator:
+             - If called within a group, the handle value may not be filled until mcclGroupEnd() completes.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommwindowregister
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommwindowregister
+         """
+         self._check_valid("register_window")
+ 
+@@ -2523,7 +2523,7 @@ class Communicator:
+             - Device communicators are automatically destroyed on communicator cleanup
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/device.html
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/types.zh-CN
+         """
+         self._check_valid("create_dev_comm")
+ 
+@@ -2590,7 +2590,7 @@ class Communicator:
+             - Nothing can be assumed about completion or correctness of enqueued operations after an error.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommgetasyncerror
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommgetasyncerror
+         """
+         self._check_valid("get async error")
+         return _mccl_bindings.comm_get_async_error(self._comm)
+diff --git a/bindings/mccl4py/mccl4py/core/group.py b/bindings/mccl4py/mccl4py/core/group.py
+index 7d73e043..2dbeaca9 100644
+--- a/bindings/mccl4py/mccl4py/core/group.py
++++ b/bindings/mccl4py/mccl4py/core/group.py
+@@ -16,7 +16,7 @@ efficient batching and overlapping of communication operations. Group calls allo
+ multiple collective operations to be launched together with better performance and
+ the ability to simulate operations for performance analysis.
+ 
+-See more details at: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/usage/groups.html
++See more details at: https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/usage/groups.zh-CN
+ """
+ 
+ from __future__ import annotations
+@@ -82,7 +82,7 @@ def group_start() -> None:
+     performance by allowing MCCL to optimize the operation sequence.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/group.html#mcclgroupstart
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/group.zh-CN#mcclgroupstart
+     """
+     return _mccl_bindings.group_start()
+ 
+@@ -95,7 +95,7 @@ def group_end() -> None:
+     This must be called to actually perform the batched operations.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/group.html#mcclgroupend
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/group.zh-CN#mcclgroupend
+     """
+     return _mccl_bindings.group_end()
+ 
+@@ -111,7 +111,7 @@ def group_simulate_end(sim_info: GroupSimInfo | None) -> None:
+         - sim_info (GroupSimInfo, optional): Simulation info object to store estimated time, or None.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/group.html#mcclgroupsimulateend
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/group.zh-CN
+     """
+     if sim_info is None:
+         return _mccl_bindings.group_simulate_end(None)
+@@ -127,7 +127,7 @@ def group() -> Generator[None, None, None]:
+     This ensures proper cleanup even if an exception occurs.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/usage/groups.html
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/usage/groups.zh-CN
+     """
+     group_start()
+     try:
+diff --git a/bindings/mccl4py/mccl4py/core/resources.py b/bindings/mccl4py/mccl4py/core/resources.py
+index 838f7d23..b49b4250 100644
+--- a/bindings/mccl4py/mccl4py/core/resources.py
++++ b/bindings/mccl4py/mccl4py/core/resources.py
+@@ -126,7 +126,7 @@ class RegisteredBufferHandle(CommResource):
+         is_valid (bool): Whether the registration is still valid.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommregister
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommregister
+     """
+ 
+     def __init__(self, comm_ptr: int, buffer_ptr: int, size: int):
+@@ -152,7 +152,7 @@ class RegisteredBufferHandle(CommResource):
+         Registers buffer with MCCL for zero-copy communication.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommregister
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommregister
+         """
+         self._handle = _mccl_bindings.comm_register(self._comm_ptr, self._buffer_ptr, self._size)
+ 
+@@ -161,7 +161,7 @@ class RegisteredBufferHandle(CommResource):
+         Deregisters buffer from MCCL.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommderegister
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommderegister
+         """
+         if self._handle is not None:
+             _mccl_bindings.comm_deregister(self._comm_ptr, self._handle)
+@@ -217,7 +217,7 @@ class RegisteredWindowHandle(CommResource):
+         This is a collective operation. All ranks must call register_window() with equal buffer sizes.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommwindowregister
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommwindowregister
+     """
+ 
+     def __init__(self, comm_ptr: int, buffer_ptr: int, size: int, flags: WindowFlag | None = None):
+@@ -248,7 +248,7 @@ class RegisteredWindowHandle(CommResource):
+             This is a collective operation called during initialization.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommwindowregister
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommwindowregister
+         """
+         self._handle = _mccl_bindings.comm_window_register(
+             self._comm_ptr, self._buffer_ptr, self._size, self._flags.value
+@@ -263,7 +263,7 @@ class RegisteredWindowHandle(CommResource):
+             accessed by any MCCL operation.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/comms.html#mcclcommwindowderegister
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/comms.zh-CN#mcclcommwindowderegister
+         """
+         if self._handle is not None:
+             _mccl_bindings.comm_window_deregister(self._comm_ptr, self._handle)
+@@ -389,7 +389,7 @@ class CustomRedOp(CommResource):
+         op (int): Operator handle for use in reduction operations.
+ 
+     See Also:
+-        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/ops.html#mcclredopcreatepremulsum
++        https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/ops.zh-CN#mcclredopcreatepremulsum
+     """
+ 
+     def __init__(
+@@ -424,7 +424,7 @@ class CustomRedOp(CommResource):
+         Creates the custom reduction operator in MCCL.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/ops.html#mcclredopcreatepremulsum
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/ops.zh-CN#mcclredopcreatepremulsum
+         """
+         self._op = _mccl_bindings.red_op_create_pre_mul_sum(
+             self._scalar_ptr, int(self._datatype), int(self._residence), self._comm_ptr
+@@ -435,7 +435,7 @@ class CustomRedOp(CommResource):
+         Destroys the custom reduction operator in MCCL.
+ 
+         See Also:
+-            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/api/ops.html#mcclredopdestroy
++            https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/ops.zh-CN#mcclredopdestroy
+         """
+         if self._op is not None:
+             _mccl_bindings.red_op_destroy(self._op, self._comm_ptr)
+diff --git a/bindings/mccl4py/pyproject.toml b/bindings/mccl4py/pyproject.toml
+index 721e87aa..f786d3f0 100644
+--- a/bindings/mccl4py/pyproject.toml
++++ b/bindings/mccl4py/pyproject.toml
+@@ -47,8 +47,8 @@ test = [
+ 
+ [project.urls]
+ homepage = "https://www.mthreads.com"
+-documentation = "https://confluence.mthreads.com/display/SWNET/modules"
+-repository = "https://sh-code.mthreads.com/sw/mccl"
++documentation = "https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/"
++repository = "https://github.com/MooreThreads/mccl"
+ 
+ [build-system]
+ requires = [
+diff --git a/bindings/mccl4py/setup.py b/bindings/mccl4py/setup.py
+index a179c156..4f29f3bb 100644
+--- a/bindings/mccl4py/setup.py
++++ b/bindings/mccl4py/setup.py
+@@ -1,3 +1,7 @@
++#
++# Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++#
+ import os
+ from pathlib import Path
+ 
+diff --git a/contrib/mccl_ep/python/pyproject.toml b/contrib/mccl_ep/python/pyproject.toml
+index d786f1fe..20b3fb6d 100644
+--- a/contrib/mccl_ep/python/pyproject.toml
++++ b/contrib/mccl_ep/python/pyproject.toml
+@@ -27,8 +27,7 @@ classifiers = [
+     "Programming Language :: Python :: 3.11",
+     "Programming Language :: Python :: 3.12",
+     "Programming Language :: Python :: Implementation :: CPython",
+-    "Environment :: GPU :: NVIDIA MUSA",
+-    "Environment :: GPU :: NVIDIA MUSA :: 12",
++    "Environment :: GPU :: MUSA",
+ ]
+ 
+ dependencies = []
+@@ -39,9 +38,9 @@ torch = [
+ ]
+ 
+ [project.urls]
+-homepage = "https://developer.nvidia.com/mccl"
+-repository = "https://github.com/NVIDIA/mccl"
+-issues = "https://github.com/NVIDIA/mccl/issues"
++homepage = "https://www.mthreads.com"
++repository = "https://github.com/MooreThreads/mccl"
++issues = "https://github.com/MooreThreads/mccl/issues"
+ 
+ [build-system]
+ requires = ["setuptools>=77.0"]
+diff --git a/examples/01_communicators/02_one_device_per_pthread/Makefile b/examples/01_communicators/02_one_device_per_pthread/Makefile
+index 2ff519fa..5f0745d3 100644
+--- a/examples/01_communicators/02_one_device_per_pthread/Makefile
++++ b/examples/01_communicators/02_one_device_per_pthread/Makefile
+@@ -43,7 +43,7 @@ test: $(TARGET)
+ 	@echo "Running with default thread count (number of GPUs)"
+ 	./$(TARGET)
+ 	@echo ""
+-	@if [ "$$(moore threads-smi -L | wc -l)" -ge 2 ]; then \
++	@if [ "$$(mthreads-gmi -L | wc -l)" -ge 2 ]; then \
+ 		echo "Running with 2 threads"; \
+ 		NTHREADS=2 ./$(TARGET); \
+ 	fi
+diff --git a/examples/01_communicators/README.md b/examples/01_communicators/README.md
+index f50e4ecc..459ed5c9 100644
+--- a/examples/01_communicators/README.md
++++ b/examples/01_communicators/README.md
+@@ -193,9 +193,9 @@ cd 07_comm_manage_memory && make test
+ 
+ ## References
+ - [Moore Threads MCCL User Guide
+-  Examples](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/examples.html)
++  Examples](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/examples)
+ - [MCCL API
+-  Reference](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/api.html)
++  Reference](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/)
+ - [MUSA Programming
+-  Guide](https://docs.mthreads.com/musa/musa-c-programming-guide/)
++  Guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide)
+ - [MPI Standard](https://www.mpi-forum.org/docs/)
+diff --git a/examples/02_point_to_point/README.md b/examples/02_point_to_point/README.md
+index b92c4d03..188a427c 100644
+--- a/examples/02_point_to_point/README.md
++++ b/examples/02_point_to_point/README.md
+@@ -66,8 +66,8 @@ cd 01_ring_pattern && make
+ 
+ ## References
+ - [MCCL User Guide:
+-  Examples](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/examples.html)
++  Examples](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/examples)
+ - [MCCL API
+-  Reference](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/api.html)
++  Reference](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/)
+ - [MUSA Programming
+-  Guide](https://docs.mthreads.com/musa/musa-c-programming-guide/)
++  Guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide)
+diff --git a/examples/03_collectives/README.md b/examples/03_collectives/README.md
+index b1f5fac8..801cdb52 100644
+--- a/examples/03_collectives/README.md
++++ b/examples/03_collectives/README.md
+@@ -69,8 +69,8 @@ cd 01_allreduce && make
+ 
+ ## References
+ - [MCCL User Guide:
+-  Examples](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/examples.html)
++  Examples](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/examples)
+ - [MCCL API
+-  Reference](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/api.html)
++  Reference](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/)
+ - [MUSA Programming
+-  Guide](https://docs.mthreads.com/musa/musa-c-programming-guide/)
++  Guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide)
+diff --git a/examples/04_user_buffer_registration/01_allreduce/README.md b/examples/04_user_buffer_registration/01_allreduce/README.md
+index 0080044b..df80101f 100644
+--- a/examples/04_user_buffer_registration/01_allreduce/README.md
++++ b/examples/04_user_buffer_registration/01_allreduce/README.md
+@@ -141,7 +141,7 @@ User buffer registration provides several performance advantages:
+ 
+ **Important**: Buffers must be allocated with `mcclMemAlloc` or a compatible
+ allocator for registration to work. See The [General Buffer Registration
+-](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/usage/bufferreg.html#general-buffer-registration)
++](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/usage/bufferreg.zh-CN)
+ section of the user guide.
+ 
+ **Important**: If any rank in a communicator passes registered buffers to a MCCL
+@@ -161,7 +161,7 @@ result in undefined behavior.
+ 
+ 1. **Registration Failure**: Buffers MUST be allocated with `mcclMemAlloc` or
+    another qualified allocator (not `musaMalloc`) for registration. See [Buffer
+-   Registration](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/usage/bufferreg.html)
++   Registration](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/usage/bufferreg.zh-CN)
+    section for details.
+ 2. **Allocation Error**: If `mcclMemAlloc` fails, check MCCL version (requires
+    2.19.x+) and available memory
+diff --git a/examples/04_user_buffer_registration/README.md b/examples/04_user_buffer_registration/README.md
+index 29581531..67cbee66 100644
+--- a/examples/04_user_buffer_registration/README.md
++++ b/examples/04_user_buffer_registration/README.md
+@@ -74,8 +74,8 @@ cd 01_allreduce && make
+ 
+ ## References
+ - [MCCL User Guide:
+-  Examples](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/examples.html)
++  Examples](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/examples)
+ - [MCCL API
+-  Reference](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/api.html)
++  Reference](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/)
+ - [MUSA Programming
+-  Guide](https://docs.mthreads.com/musa/musa-c-programming-guide/)
++  Guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide)
+diff --git a/examples/05_symmetric_memory/01_allreduce/README.md b/examples/05_symmetric_memory/01_allreduce/README.md
+index 7a7723be..2302a282 100644
+--- a/examples/05_symmetric_memory/01_allreduce/README.md
++++ b/examples/05_symmetric_memory/01_allreduce/README.md
+@@ -138,10 +138,8 @@ Symmetric memory registration provides several performance advantages:
+ - **Better Memory Access Patterns**: Consistent layouts enable better caching
+   and memory access optimization
+ 
+-For more information on the performance benefits see the [Enabling Fast
+-Inference and Resilient Training with MCCL
+-2.27](https://developer.mthreads.com/blog/enabling-fast-inference-and-resilient-training-with-mccl-2-27/)
+-blog.
++For more information on MCCL performance, see the [MCCL developer
++guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/).
+ 
+ **Important**: Buffers must be allocated using the MUSA Virtual Memory
+ Management (VMM) API. MCCL provides the `mcclMemAlloc` convenience function for
+diff --git a/examples/05_symmetric_memory/README.md b/examples/05_symmetric_memory/README.md
+index 69cb877f..d178fb43 100644
+--- a/examples/05_symmetric_memory/README.md
++++ b/examples/05_symmetric_memory/README.md
+@@ -113,8 +113,8 @@ cd 03_win_get_user_ptr && make
+ 
+ ## References
+ - [MCCL User Guide:
+-  Examples](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/examples.html)
++  Examples](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/examples)
+ - [MCCL API
+-  Reference](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/api.html)
++  Reference](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/)
+ - [MUSA Programming
+-  Guide](https://docs.mthreads.com/musa/musa-c-programming-guide/)
++  Guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide)
+diff --git a/examples/06_device_api/01_allreduce_lsa/README.md b/examples/06_device_api/01_allreduce_lsa/README.md
+index 28afb7e6..abc67667 100644
+--- a/examples/06_device_api/01_allreduce_lsa/README.md
++++ b/examples/06_device_api/01_allreduce_lsa/README.md
+@@ -184,7 +184,7 @@ All elements correctly sum to 6 (ranks 0-3)
+ ### Issue: MCCL warning communicator does not support symmetric memory
+ MCCL selects support for symmetric memory operations based on GPU connectivity.
+ If the GPUs on a node are only connected through e.g. the inter-CPU link,
+-symmetric memory will not be supported. **Solution:** Use `moore threads-smi` to
++symmetric memory will not be supported. **Solution:** Use `mthreads-gmi` to
+ identify and select a subset of GPUs (e.g. via `MUSA_VISIBLE_DEVICES`) connected
+ through MTlink or PCIe.
+ 
+diff --git a/examples/06_device_api/03_alltoall_hybrid/README.md b/examples/06_device_api/03_alltoall_hybrid/README.md
+index 8ad81a12..b98e9633 100644
+--- a/examples/06_device_api/03_alltoall_hybrid/README.md
++++ b/examples/06_device_api/03_alltoall_hybrid/README.md
+@@ -203,7 +203,7 @@ Hybrid AlltoAll result: PASSED
+ 
+ ### Issue: LSA barriers not supported
+ **Cause:** GPUs not connected through MTLink or PCIe for direct memory access
+-**Solution:** Verify GPU topology with `moore threads-smi topo -m` and ensure proper LSA-capable connections
++**Solution:** Verify GPU topology with `mthreads-gmi topo -m` and ensure proper LSA-capable connections
+ 
+ ### Issue: Hybrid synchronization failures
+ **Solution:** Ensure both `lsaBarrierCount` and `railGinBarrierCount` match the number of thread blocks in kernel launch configuration
+diff --git a/examples/06_device_api/10_api_232_validation/check_ir_symbols.py b/examples/06_device_api/10_api_232_validation/check_ir_symbols.py
+index ae27d743..5b40d0d4 100644
+--- a/examples/06_device_api/10_api_232_validation/check_ir_symbols.py
++++ b/examples/06_device_api/10_api_232_validation/check_ir_symbols.py
+@@ -1,3 +1,7 @@
++#
++# Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++#
+ #!/usr/bin/env python3
+ """Check C-linkage device exports against NCCL v2.32.3-1 declarations."""
+ import argparse
+diff --git a/examples/06_device_api/10_api_232_validation/check_layout.py b/examples/06_device_api/10_api_232_validation/check_layout.py
+index 328a839e..6868c648 100644
+--- a/examples/06_device_api/10_api_232_validation/check_layout.py
++++ b/examples/06_device_api/10_api_232_validation/check_layout.py
+@@ -1,3 +1,7 @@
++#
++# Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++#
+ #!/usr/bin/env python3
+ """Compare public device layouts with an actual NCCL v2.32.3-1 checkout.
+ 
+diff --git a/examples/06_device_api/11_vmm_gap_probe/main.cc b/examples/06_device_api/11_vmm_gap_probe/main.cc
+index 947a79fe..eacf0d4a 100644
+--- a/examples/06_device_api/11_vmm_gap_probe/main.cc
++++ b/examples/06_device_api/11_vmm_gap_probe/main.cc
+@@ -1,3 +1,6 @@
++/* Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0
++ */
+ #include "musa.h"
+ #include "musa_context_compat.h"
+ #include <cstdio>
+diff --git a/examples/06_device_api/13_gfd_publish_race/main.cu b/examples/06_device_api/13_gfd_publish_race/main.cu
+index f823863a..86e8cf72 100644
+--- a/examples/06_device_api/13_gfd_publish_race/main.cu
++++ b/examples/06_device_api/13_gfd_publish_race/main.cu
+@@ -1,3 +1,6 @@
++/* Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0
++ */
+ /*
+  * GIN proxy GFD publication race.
+  *
+diff --git a/examples/06_device_api/14_devcomm_resource_window_lifecycle/run_test.sh b/examples/06_device_api/14_devcomm_resource_window_lifecycle/run_test.sh
+index 845c80cf..2954322e 100755
+--- a/examples/06_device_api/14_devcomm_resource_window_lifecycle/run_test.sh
++++ b/examples/06_device_api/14_devcomm_resource_window_lifecycle/run_test.sh
+@@ -1,4 +1,7 @@
+ #!/usr/bin/env bash
++# Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++
+ 
+ set -u
+ 
+diff --git a/examples/06_device_api/README.md b/examples/06_device_api/README.md
+index 15d01489..d9ed7b87 100644
+--- a/examples/06_device_api/README.md
++++ b/examples/06_device_api/README.md
+@@ -177,8 +177,8 @@ cd 07_gin_flushasync_smoke && make
+ 
+ ## References
+ - [MCCL User Guide:
+-  Examples](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/examples.html)
++  Examples](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/examples)
+ - [MCCL API
+-  Reference](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/api.html)
++  Reference](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/api_reference/)
+ - [MUSA Programming
+-  Guide](https://docs.mthreads.com/musa/musa-c-programming-guide/)
++  Guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide)
+diff --git a/examples/README.md b/examples/README.md
+index a0629b51..458febb4 100644
+--- a/examples/README.md
++++ b/examples/README.md
+@@ -18,13 +18,13 @@ to effectively use MCCL in their applications. The examples progress from basic
+ concepts to advanced usage patterns, with each example featuring a detailed
+ README file. The APIs and features covered here are far from the complete set of
+ what MCCL provides. The [MCCL
+-Documentation](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/index.html)
++Documentation](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/)
+ includes a detailed description of MCCL features and APIs.
+ 
+ These examples showcase individual features but are not intended to maximize the
+ performance for an individual communication pattern. For a performance
+ implementation please refer to the
+-[mccl-tests](https://github.com/MooreThreads/mccl-tests/) GitHub repository.
++[`tools/mccl-test`](../tools/mccl-test) directory in this repository.
+ 
+ ## Basic Examples
+ We start with the most basic MCCL operations. All examples in this section are
+@@ -140,7 +140,7 @@ build these examples:
+ - `MUSA_VISIBLE_DEVICES`: Comma delimited list of GPUs visible to the
+   application.
+ - All other MCCL [environment
+-  variables](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/env.html)
++  variables](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/env)
+   apply.
+ 
+ ## Supported OS
+@@ -150,5 +150,5 @@ Linux
+ Each example includes a /Common Issues and Solutions/ section for the individual
+ tests. For general runtime issues use the debug output enabled by setting
+ `MCCL_DEBUG=INFO` for detailed logging. The
+-[Troubleshooting](https://docs.mthreads.com/deeplearning/mccl/user-guide/docs/troubleshooting.html)
++[Troubleshooting](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/troubleshooting/)
+ section of the MCCL documentation also includes many helpful tips.
+diff --git a/ext-net/google-fastsocket/Makefile b/ext-net/google-fastsocket/Makefile
+index c4a83b26..65f04091 100644
+--- a/ext-net/google-fastsocket/Makefile
++++ b/ext-net/google-fastsocket/Makefile
+@@ -11,7 +11,7 @@ $(PLUGIN_SO): mccl-fastsocket/*.cc
+ 	$(CC) $(INC) -fPIC -shared -o $@ -Wl,-soname,$(PLUGIN_SO) $^
+ 
+ mccl-fastsocket/*.cc:
+-	git clone https://github.com/google/mccl-fastsocket.git
++	git clone https://github.com/google/nccl-fastsocket.git mccl-fastsocket
+ 
+ install: $(BUILDDIR)/lib/$(PLUGIN_SO)
+ 
+diff --git a/ext-profiler/example/README.md b/ext-profiler/example/README.md
+index a2a94fde..c863a612 100644
+--- a/ext-profiler/example/README.md
++++ b/ext-profiler/example/README.md
+@@ -65,9 +65,9 @@ generated by remote proxies. A list of pools and their size is reported below:
+ - `MCCL_PROFILE_PROXY_CTRL_POOL_SIZE` (16)
+ - `MCCL_PROFILE_PROXY_DETACH_POOL_SIZE` (256)
+ 
+-Remote proxy operations are generated when PXN is in use. Refer to this article for more information
+-about PXN and how it works:
+-https://developer.mthreads.com/blog/doubling-all2all-performance-with-moorethreads-collective-communication-library-2-12/
++Remote proxy operations are generated when PXN is in use. Refer to the MCCL developer guide
++for more information about PXN and how it works:
++https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/
+ 
+ # Reported events
+ 
+diff --git a/ext-profiler/inspector/README.md b/ext-profiler/inspector/README.md
+index cc19334e..0697051e 100644
+--- a/ext-profiler/inspector/README.md
++++ b/ext-profiler/inspector/README.md
+@@ -99,14 +99,6 @@ export MCCL_INSPECTOR_DUMP_DIR=/path/to/logs/${SLURM_JOB_ID}/
+ srun your_mccl_application
+ ```
+ 
+-## Example Scripts
+-
+-For detailed example scripts showing how to integrate MCCL Inspector with different workloads, see the **[test/examples/](test/examples/)** directory:
+-
+-- **Single Node Example**: Basic MCCL performance testing with inspector
+-- **Multi-Node SLURM Example**: Comprehensive multi-node testing with various collective operations
+-- **Training Workload Example**: Integration with distributed training workloads
+-
+ ## Output Example
+ 
+ Each output file contains JSON objects with the following structure:
+diff --git a/ext-profiler/inspector/inspector.cc b/ext-profiler/inspector/inspector.cc
+index 4c37aadb..855adbf6 100644
+--- a/ext-profiler/inspector/inspector.cc
++++ b/ext-profiler/inspector/inspector.cc
+@@ -1332,7 +1332,7 @@ inspectorResult_t inspectorDelComm(struct inspectorCommInfo *commInfo) {
+  *   the bus bandwidth calculation according to the communication
+  *   pattern of each collective, as described in the MCCL performance
+  *   documentation:
+- *   https://github.com/MooreThreads/mccl-tests/blob/master/doc/PERFORMANCE.md
++ *   tools/mccl-test/doc/PERFORMANCE.md
+  *
+  * Thread Safety:
+  *
+diff --git a/ext-tuner/README.md b/ext-tuner/README.md
+index 8342e169..7b90f1fa 100644
+--- a/ext-tuner/README.md
++++ b/ext-tuner/README.md
+@@ -176,7 +176,7 @@ When developing new tuner plugins:
+ 
+ ## Resources
+ 
+-- [MCCL Documentation](https://docs.mthreads.com/deeplearning/mccl/)
++- [MCCL Documentation](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/)
+ - Example plugin implementations in this directory
+ 
+ For questions and support, refer to the MCCL community resources and documentation.
+diff --git a/makefiles/formatting.mk b/makefiles/formatting.mk
+index a2b1e4b5..6c9336a1 100644
+--- a/makefiles/formatting.mk
++++ b/makefiles/formatting.mk
+@@ -20,7 +20,7 @@ ASTYLETAR := $(ASTYLEDIR)/astyle.tar.gz
+ ASTYLEBIN := $(ASTYLEDIR)/astyle/build/gcc/bin/astyle
+ ASTYLEBLD := $(ASTYLEDIR)/astyle/build/gcc/
+ ASTYLEVER := 3.1
+-ASTYLEURL := "https://versaweb.dl.sourceforge.net/project/astyle/astyle/astyle%20$(ASTYLEVER)/astyle_$(ASTYLEVER)_linux.tar.gz"
++ASTYLEURL := "https://downloads.sourceforge.net/project/astyle/astyle/astyle%20$(ASTYLEVER)/astyle_$(ASTYLEVER)_linux.tar.gz"
+ 
+ $(ASTYLEDIR) :
+ 	@mkdir -p $(ASTYLEDIR)
+diff --git a/makefiles/version.mk b/makefiles/version.mk
+index ed72b24e..add848a7 100644
+--- a/makefiles/version.mk
++++ b/makefiles/version.mk
+@@ -15,8 +15,8 @@
+ MCCL_MAJOR   := 2
+ MCCL_MINOR   := 32
+ MCCL_PATCH   := 3
+-MCCL_SUFFIX  := pre
+-# PRE means not fully feature-aligned, only API-aligned.
++MCCL_SUFFIX  :=
++# Empty suffix for the MCCL 2.32.3 release.
+ 
+ PKG_REVISION := 1
+ # inner release version
+diff --git a/pkg/redhat/mccl.spec.in b/pkg/redhat/mccl.spec.in
+index b7b3609c..d863aef3 100644
+--- a/pkg/redhat/mccl.spec.in
++++ b/pkg/redhat/mccl.spec.in
+@@ -5,7 +5,7 @@ Summary:        Moore Threads Collective Communication Library (MCCL) Runtime
+ 
+ Group:          Development/Libraries
+ License:        Apache-2.0 AND BSD-3-Clause AND MIT AND (Apache-2.0 WITH LLVM-exception)
+-URL:            http://developer.mthreads.com/mccl
++URL:            https://github.com/MooreThreads/mccl
+ Source0:        mccl_${mccl:Major}.${mccl:Minor}.${mccl:Patch}${mccl:Suffix}-${pkg:Revision}+musa${musa:Major}.${musa:Minor}_${pkg:Arch}.txz
+ Requires(pre,preun): /sbin/ldconfig
+ 
+diff --git a/src/Makefile b/src/Makefile
+index ceab777f..563f5ae3 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -57,7 +57,7 @@ BINDIR := $(BUILDDIR)/bin
+ ##### target files
+ MUSARTLIB  ?= musart_static
+ 
+-# Use compatibility shim only with static musart; see https://github.com/MooreThreads/mccl/issues/658
++# Use compatibility shim only with static musart
+ ifeq ($(MUSARTLIB), musart_static)
+ 	LIBSRCFILES += enhcompat.cc
+ endif
+diff --git a/src/dev_runtime.cc b/src/dev_runtime.cc
+index ef9cc25e..ce202eb2 100644
+--- a/src/dev_runtime.cc
++++ b/src/dev_runtime.cc
+@@ -1521,7 +1521,7 @@ mcclResult_t mcclDevrCommCreateInternal(
+     struct mcclDevCommRequirements const* reqs, struct mcclDevComm* userDevComm
+   ) {
+   // Build in the runtime layout, then copy exactly the caller's device ABI.
+-  // Older 2.32.3-pre headers share the version number but have a shorter reqs.
++  // Older headers built from the 2.32.3 development line share the version number but have a shorter reqs.
+   mcclDevComm currentDevComm{};
+   mcclDevComm* outDevComm = &currentDevComm;
+   mcclResult_t ret = mcclSuccess;
+diff --git a/src/device/common.h b/src/device/common.h
+index bfe54811..9232863e 100644
+--- a/src/device/common.h
++++ b/src/device/common.h
+@@ -364,7 +364,7 @@ struct RunWorkBatch {
+       // However, the code ensures that the participation is on a per-warp basis.
+       // coverity[device_thread_diverged:FALSE]
+ 
+-      // NOTE: jira https://jira.mthreads.com/browse/SW-74604  
++      // NOTE: SW-74604 tracks this limitation.  
+       // We should use all threads to work, otherwise will hang at barrier()
+       // if (tid < subtn)
+       RunWorkColl<Fn, T, RedOp, Algo, Proto>().run(tid, subtn, work);
+diff --git a/src/device/op128.h b/src/device/op128.h
+index f7626c0c..6203ddef 100644
+--- a/src/device/op128.h
++++ b/src/device/op128.h
+@@ -286,7 +286,7 @@ template<> __device__ __forceinline__ void st_relaxed_gpu_global<0>(uintptr_t ad
+   DEFINE_ld_st_gpu_relaxed__size(bytes, data_cxx_ty, data_mtx_ty, data_reg_ty) \
+ 
+ // Single-byte types use 4-byte registers since there is no 1-byte register
+-// character for asm blocks. See https://docs.mthreads.com/musa/inline-mtx-assembly/index.html#constraints
++// character for asm blocks. See https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/programming-guide
+ // TODO-ld_volatile & st_volatile shoud attention that 4bytes in type is not correct. We change from `uint32_t` to `uint8_t`
+ // FIX_ME-Please change the MTX implementation for this usage.
+ DEFINE_ld_st__size(1, uint8_t, b8, r)
+diff --git a/src/graph/topo.cc b/src/graph/topo.cc
+index 1b5863a4..690fff5d 100644
+--- a/src/graph/topo.cc
++++ b/src/graph/topo.cc
+@@ -2072,7 +2072,7 @@ mcclResult_t mcclTopoGetSystem(struct mcclComm* comm, struct mcclTopoSystem** sy
+     MCCLCHECKGOTO(mcclTopoGetXmlFromFile(xmlTopoFile, xml, 1), ret, fail);
+   } else {
+     // Try default XML topology location
+-    MCCLCHECKGOTO(mcclTopoGetXmlFromFile("/var/run/moore threads-topologyd/virtualTopology.xml", xml, 0), ret, fail);
++    MCCLCHECKGOTO(mcclTopoGetXmlFromFile("/var/run/mthreads-topologyd/virtualTopology.xml", xml, 0), ret, fail);
+   }
+   // Fixup the cpu's host_hashes.
+   struct mcclXmlNode* node;
+diff --git a/src/include/dev_runtime_legacy.h b/src/include/dev_runtime_legacy.h
+index dd6a208a..769f4e3a 100644
+--- a/src/include/dev_runtime_legacy.h
++++ b/src/include/dev_runtime_legacy.h
+@@ -1,4 +1,7 @@
+-// Frozen MCCL 2.32.3-pre device layout (develop 2bcab267).
++/* Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++// Frozen MCCL 2.32.3 device layout (develop 2bcab267).
+ // Only used to serve applications compiled before the runtime-version API.
+ #ifndef MCCL_DEV_RUNTIME_LEGACY_H_
+ #define MCCL_DEV_RUNTIME_LEGACY_H_
+@@ -111,7 +114,7 @@ inline bool mcclRequirementsUseLegacyDeviceLayout(size_t size) {
+ }
+ 
+ constexpr size_t mcclLegacyRequirementsSize = sizeof(mcclDevCommRequirementsLegacy);
+-static_assert(mcclLegacyRequirementsSize == 96, "Frozen MCCL 2.32.3-pre requirements ABI");
++static_assert(mcclLegacyRequirementsSize == 96, "Frozen MCCL 2.32.3 requirements ABI");
+ static_assert(offsetof(mcclDevCommRequirementsLegacy, worldGinBarrierCount) ==
+               offsetof(mcclDevCommRequirements, worldGinBarrierCount), "Legacy requirements prefix");
+ static_assert(offsetof(mcclDevCommRequirementsLegacy, worldGinBarrierCount) + sizeof(int) ==
+diff --git a/src/include/mttx3/mtToolsExt.h b/src/include/mttx3/mtToolsExt.h
+index ef57c3ea..e4c6a4a4 100644
+--- a/src/include/mttx3/mtToolsExt.h
++++ b/src/include/mttx3/mtToolsExt.h
+@@ -1335,7 +1335,7 @@ MTTX_DECLSPEC void MTTX_API mttxNameOsThreadW(uint32_t threadId, const wchar_t*
+ *
+ * \par Example:
+ * \code
+-* mttxDomainCreateA("com.moore threads.mttx.example");
++* mttxDomainCreateA("com.moorethreads.mttx.example");
+ * mttxStringHandle_t message = mttxDomainRegisterStringA(domain, "registered string");
+ * mttxEventAttributes_t eventAttrib = {0};
+ * eventAttrib.version = MTTX_VERSION;
+@@ -1385,7 +1385,7 @@ MTTX_DECLSPEC mttxStringHandle_t MTTX_API mttxDomainRegisterStringW(mttxDomainHa
+ *
+ * \par Example:
+ * \code
+-* mttxDomainHandle_t domain = mttxDomainCreateA("com.moore threads.mttx.example");
++* mttxDomainHandle_t domain = mttxDomainCreateA("com.moorethreads.mttx.example");
+ *
+ * mttxMarkA("mttxMarkA to global domain");
+ *
+@@ -1398,7 +1398,7 @@ MTTX_DECLSPEC mttxStringHandle_t MTTX_API mttxDomainRegisterStringW(mttxDomainHa
+ * mttxEventAttributes_t eventAttrib2 = {0};
+ * eventAttrib2.version = MTTX_VERSION;
+ * eventAttrib2.size = MTTX_EVENT_ATTRIB_STRUCT_SIZE;
+-* eventAttrib2.message.ascii = "mttxDomainMarkEx to com.moore threads.mttx.example";
++* eventAttrib2.message.ascii = "mttxDomainMarkEx to com.moorethreads.mttx.example";
+ * mttxDomainMarkEx(domain, &eventAttrib2);
+ * mttxDomainDestroy(domain);
+ * \endcode
+@@ -1421,7 +1421,7 @@ MTTX_DECLSPEC mttxDomainHandle_t MTTX_API mttxDomainCreateW(const wchar_t* name)
+ *
+ * \par Example:
+ * \code
+-* mttxDomainHandle_t domain = mttxDomainCreateA("com.moore threads.mttx.example");
++* mttxDomainHandle_t domain = mttxDomainCreateA("com.moorethreads.mttx.example");
+ * mttxDomainDestroy(domain);
+ * \endcode
+ *
+diff --git a/src/include/mttx3/mttx3.hpp b/src/include/mttx3/mttx3.hpp
+index dcb55ac6..82d60ea5 100644
+--- a/src/include/mttx3/mttx3.hpp
++++ b/src/include/mttx3/mttx3.hpp
+@@ -133,11 +133,6 @@
+  * } // Range ends when `r` is destroyed
+  * \endcode
+  *
+- * The example code above generates the following timeline view in Nsight
+- * Systems:
+- *
+- * \image html
+- * https://raw.githubusercontent.com/Moore Threads/MTTX/release-v3/docs/images/example_range.png
+  *
+  * Alternatively, use the \ref MACROS like `MTTX3_FUNC_RANGE()` to add
+  * ranges to your code that automatically use the name of the enclosing function
+@@ -228,9 +223,7 @@
+  * mttx3::domain const& D = mttx3::domain::get<my_domain>();
+  * \endcode
+  * For more information about MTTX and how it can be used, see
+- * https://docs.mthreads.com/musa/profiler-users-guide/index.html#mttx and
+- * https://devblogs.moore threads.com/musa-pro-tip-generate-custom-application-profile-timelines-mttx/
+- * for more information.
++ * https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/profiling
+  *
+  * \section RANGES Ranges
+  *
+diff --git a/src/init.cc b/src/init.cc
+index 79fb7d1d..c06c7328 100644
+--- a/src/init.cc
++++ b/src/init.cc
+@@ -381,7 +381,7 @@ static mcclResult_t dmaBufSupported(struct mcclComm* comm) {
+   (void) MUPFN(muDeviceGetAttribute(&flag, MU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, dev));
+   if (flag == 0) return mcclInternalError;
+ 
+-  // Try if sub allocation DMA-BUF export is available (Wait support for https://jira.mthreads.com/browse/SW-56197)
++  // Try if sub allocation DMA-BUF export is available (Wait support for SW-56197)
+   MUdeviceptr ptr, exportedPtr;
+   int fd;
+   MUPFN(muMemAlloc(&ptr, MCCL_REC_PAGE_SIZE));
+diff --git a/src/transport/gdaki/doca-gpunetio/src/doca_gpunetio_high_level.cpp b/src/transport/gdaki/doca-gpunetio/src/doca_gpunetio_high_level.cpp
+index a554997e..db208360 100644
+--- a/src/transport/gdaki/doca-gpunetio/src/doca_gpunetio_high_level.cpp
++++ b/src/transport/gdaki/doca-gpunetio/src/doca_gpunetio_high_level.cpp
+@@ -122,7 +122,7 @@ static doca_error_t create_gpu_umem(struct doca_gpu *gpu_dev, struct ibv_pd *ibp
+         status = doca_gpu_dmabuf_fd(gpu_dev, umem_ptr, umem_sz, &dmabuf_fd);
+         if (status != DOCA_SUCCESS) {
+             DOCA_LOG(LOG_WARNING,
+-                     "GPU doesn't support dmabuf, fallback to legacy moore threads-peermem mode");
++                     "GPU doesn't support dmabuf, fallback to legacy mt_peermem mode");
+             dmabuf_fd = DOCA_VERBS_DMABUF_INVALID_FD;
+         }
+ 
+@@ -131,12 +131,12 @@ static doca_error_t create_gpu_umem(struct doca_gpu *gpu_dev, struct ibv_pd *ibp
+         if (status != DOCA_SUCCESS) {
+             if (dmabuf_fd > 0) {
+                 DOCA_LOG(LOG_WARNING,
+-                         "Failed to create gpu umem with dmabuf. Fallback to legacy moore threads-peermem "
++                         "Failed to create gpu umem with dmabuf. Fallback to legacy mt_peermem "
+                          "mode");
+                 status = doca_verbs_umem_create(ibctx, umem_ptr, umem_sz, IBV_ACCESS_LOCAL_WRITE,
+                                                 DOCA_VERBS_DMABUF_INVALID_FD, 0, umem);
+                 if (status != DOCA_SUCCESS) {
+-                    DOCA_LOG(LOG_ERR, "Failed to create gpu umem with moore threads-peermem mode");
++                    DOCA_LOG(LOG_ERR, "Failed to create gpu umem with mt_peermem mode");
+                     goto destroy_resources;
+                 }
+             } else {
+@@ -161,7 +161,7 @@ static doca_error_t create_gpu_umem(struct doca_gpu *gpu_dev, struct ibv_pd *ibp
+         status = doca_verbs_umem_create(ibctx, umem_ptr, umem_sz, IBV_ACCESS_LOCAL_WRITE,
+                                         DOCA_VERBS_DMABUF_INVALID_FD, 0, umem);
+         if (status != DOCA_SUCCESS) {
+-            DOCA_LOG(LOG_ERR, "Failed to create gpu umem with moore threads-peermem mode");
++            DOCA_LOG(LOG_ERR, "Failed to create gpu umem with mt_peermem mode");
+             goto destroy_resources;
+         }
+     }
+diff --git a/src/transport/net_ib/connect.cc b/src/transport/net_ib/connect.cc
+index b538afa5..098d3522 100644
+--- a/src/transport/net_ib/connect.cc
++++ b/src/transport/net_ib/connect.cc
+@@ -1,3 +1,6 @@
++/* Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0
++ */
+ #include "common.h"
+ #include "../net_ib_gin.h"
+ 
+diff --git a/src/transport/net_ib/gdr.cc b/src/transport/net_ib/gdr.cc
+index 1872355b..400b3ec6 100644
+--- a/src/transport/net_ib/gdr.cc
++++ b/src/transport/net_ib/gdr.cc
+@@ -1,3 +1,6 @@
++/* Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0
++ */
+ #include "common.h"
+ #include "../net_ib_gin.h"
+ 
+diff --git a/src/transport/net_ib/init.cc b/src/transport/net_ib/init.cc
+index 39694515..e8e62786 100644
+--- a/src/transport/net_ib/init.cc
++++ b/src/transport/net_ib/init.cc
+@@ -1,3 +1,6 @@
++/* Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0
++ */
+ #include "common.h"
+ #include "../net_ib_gin.h"
+ 
+diff --git a/src/transport/net_ib/p2p.cc b/src/transport/net_ib/p2p.cc
+index e78ae755..5ff7c6e5 100644
+--- a/src/transport/net_ib/p2p.cc
++++ b/src/transport/net_ib/p2p.cc
+@@ -1,3 +1,6 @@
++/* Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0
++ */
+ #include "common.h"
+ #include "../net_ib_gin.h"
+ 
+diff --git a/src/transport/net_ib/reg.cc b/src/transport/net_ib/reg.cc
+index 548c9554..d05d6fe5 100644
+--- a/src/transport/net_ib/reg.cc
++++ b/src/transport/net_ib/reg.cc
+@@ -1,3 +1,6 @@
++/* Copyright (c) 2026 Moore Threads Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0
++ */
+ #include "common.h"
+ #include "../net_ib_gin.h"
+ 

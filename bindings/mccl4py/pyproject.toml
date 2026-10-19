@@ -47,7 +47,7 @@ test = [
 
 [project.urls]
 homepage = "https://www.mthreads.com"
-documentation = "https://docs.mthreads.com"
+documentation = "https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/"
 repository = "https://github.com/MooreThreads/mccl"
 
 [build-system]

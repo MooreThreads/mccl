@@ -133,11 +133,6 @@
  * } // Range ends when `r` is destroyed
  * \endcode
  *
- * The example code above generates the following timeline view in Nsight
- * Systems:
- *
- * \image html
- * https://raw.githubusercontent.com/MooreThreads/MTTX/release-v3/docs/images/example_range.png
  *
  * Alternatively, use the \ref MACROS like `MTTX3_FUNC_RANGE()` to add
  * ranges to your code that automatically use the name of the enclosing function
@@ -228,9 +223,7 @@
  * mttx3::domain const& D = mttx3::domain::get<my_domain>();
  * \endcode
  * For more information about MTTX and how it can be used, see
- * https://docs.mthreads.com/musa/profiler-users-guide/index.html#mttx and
- * https://devblogs.mthreads.com/musa-pro-tip-generate-custom-application-profile-timelines-mttx/
- * for more information.
+ * https://docs.mthreads.com/musa-sdk/version-5.2.0/tags/profiling
  *
  * \section RANGES Ranges
  *

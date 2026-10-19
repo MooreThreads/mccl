@@ -13,6 +13,7 @@
 #include "strongstream.h"
 #include "fake_wa.h"
 #include "musawrap.h"
+#include "musa_graph_compat.h"
 #include "checks.h"
 #include "param.h"
 #include <mutex>
@@ -111,7 +112,7 @@ mcclResult_t mcclMusaGetCapturingGraph(
     MCCLCHECK(mcclMusaDriverVersion(&driver));
     if (MUSART_VERSION < 39330 || driver < 11030) {
       musaStreamCaptureStatus status;
-      MUSACHECK(musaStreamGetCaptureInfo(stream, &status, nullptr));
+      MUSACHECK(mcclStreamGetCaptureInfo(stream, &status, nullptr, nullptr, nullptr, nullptr));
       #if MUSART_VERSION >= 39330
         graph->origin = nullptr;
         graph->graph = nullptr;
@@ -128,7 +129,7 @@ mcclResult_t mcclMusaGetCapturingGraph(
         #if MCCL_MUSA_HAS_GRAPH_EDGE_DATA
         MUSACHECK(musaStreamGetCaptureInfo_v3(stream, &status, &graph->graphId, &graph->graph, nullptr, nullptr, nullptr));
         #else
-        MUSACHECK(musaStreamGetCaptureInfo_v2(stream, &status, &graph->graphId, &graph->graph, nullptr, nullptr));
+        MUSACHECK(mcclStreamGetCaptureInfo(stream, &status, &graph->graphId, &graph->graph, nullptr, nullptr));
         #endif
         if (status != musaStreamCaptureStatusActive) {
           graph->origin = nullptr;
@@ -241,7 +242,7 @@ static mcclResult_t mcclGetCaptureDeps(musaStream_t stream, struct mcclCaptureDe
     }
     MUSACHECK(res);
   #elif MUSART_VERSION >= 39330
-    musaError_t res = musaStreamGetCaptureInfo_v2(
+    musaError_t res = mcclStreamGetCaptureInfo(
         stream, &status, nullptr, nullptr, &deps->nodes, &deps->count);
     #if MUSART_VERSION >= 40330
     if (res == musaErrorLossyQuery) {
@@ -336,7 +337,7 @@ mcclResult_t mcclStrongStreamAcquire(
       #if MCCL_MUSA_HAS_GRAPH_EDGE_DATA
       MUSACHECK(musaStreamUpdateCaptureDependencies_v2(cap->captureStream, nullptr, nullptr, 0, musaStreamSetCaptureDependencies));
       #else
-      MUSACHECK(musaStreamUpdateCaptureDependencies(cap->captureStream, nullptr, 0, musaStreamSetCaptureDependencies));
+      MUSACHECK(mcclStreamUpdateCaptureDependencies(cap->captureStream, nullptr, 0, musaStreamSetCaptureDependencies));
       #endif
 
       if (mixing && firstCapture) {
@@ -383,7 +384,7 @@ static mcclResult_t mcclGraphRecordEventOnStream(
               0,
               event));
   for (int i = 0; i < (int)deps.count; i++) {
-    MUSACHECK(musaGraphAddDependencies(graph.graph, &deps.nodes[i], &recordNode, 1));
+    MUSACHECK(mcclGraphAddDependencies(graph.graph, &deps.nodes[i], &recordNode, 1));
   }
   #endif
 
@@ -396,7 +397,7 @@ static mcclResult_t mcclGraphRecordEventOnStream(
                 1,
                 musaStreamSetCaptureDependencies));
     #else
-    MUSACHECK(musaStreamUpdateCaptureDependencies(
+    MUSACHECK(mcclStreamUpdateCaptureDependencies(
                 stream,
                 &recordNode,
                 1,
@@ -491,7 +492,7 @@ mcclResult_t mcclStreamAdvanceToEvent(struct mcclMusaGraph g, musaStream_t s, mu
                   musaStreamSetCaptureDependencies), ret, cleanup);
     } else {
     #endif
-      MUSACHECKGOTO(musaStreamUpdateCaptureDependencies(
+      MUSACHECKGOTO(mcclStreamUpdateCaptureDependencies(
                   s,
                   (musaGraphNode_t*)deps.nodes,
                   deps.count,

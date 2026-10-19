@@ -17,6 +17,7 @@
 #include "trees.h"
 #include "rings.h"
 #include "topo.h"
+#include "auto_tuning.h"
 
 /******************************************************************/
 /********************* Internode connection ***********************/
@@ -498,6 +499,16 @@ mcclResult_t mcclTopoPostset(struct mcclComm* comm, int* firstRanks, int* treePa
   }
 
   comm->collChannels = comm->nChannels;
+  if (comm->autoCollChannelTarget > 0) {
+    int limit = std::min(mcclMaxNchannels(), comm->config.maxCTAs);
+    limit = std::min(limit, mcclDevMaxChannelsForArgsBytes(comm->workArgsBytes));
+    if (comm->sharedRes->owner != comm) limit = std::min(limit, comm->sharedRes->tpNChannels);
+    int pool = mcclTuning::collectiveChannelPool(nChannels, comm->autoCollChannelTarget, limit);
+    nChannels = comm->nChannels = copyChannels(comm, std::min(nChannels, pool), pool, ringPrev, ringNext);
+    comm->collChannels = std::min(comm->collChannels, nChannels);
+    INFO(MCCL_INIT, "Collective channel policy: baseline=%d pool=%d target=%d limit=%d",
+         comm->collChannels, nChannels, comm->autoCollChannelTarget, limit);
+  }
 #if MUSART_VERSION >= 40310
   // Support maximal channel usage for aggregation
   if (shared && comm->mtlsChannels > parent->mtlsResources->nChannels) {

@@ -19,6 +19,7 @@
 #include "profiler.h"
 #include "transport.h"
 #include "plugin.h"
+#include "usdt.h"
 #include <mutex>
 
 extern mcclProfiler_t* getProfiler_v1(void* lib);
@@ -270,6 +271,15 @@ mcclResult_t mcclProfilerStartP2pApiEvent(struct mcclInfo *info, bool isGraphCap
   eDescr.p2pApi.datatype = mcclDatatypeToString(info->datatype);
   eDescr.p2pApi.stream = (void *) info->stream;
   eDescr.p2pApi.graphCaptured = isGraphCaptured;
+  mcclProfilerApiState.ebpfApiCommHash = info->comm->commHash;
+  mcclProfilerApiState.ebpfApiRank = info->comm->rank;
+  mcclProfilerApiState.ebpfApiOpSeq = info->comm->opCount;
+  mcclProfilerApiState.ebpfApiKind = 0;
+  mcclProfilerApiState.ebpfApiActive = true;
+  MCCL_EBPF_USDT_PROBE9(api_begin, info->comm->commHash, info->comm->rank,
+                        info->comm->opCount, mcclProfilerApiState.ebpfApiKind,
+                        info->coll, info->count, info->datatype, info->root,
+                        isGraphCaptured);
   int p2pApiMask = mcclProfileP2pApi | mcclProfileP2p | mcclProfileProxyOp | mcclProfileProxyStep | mcclProfileKernelCh | mcclProfileNetPlugin;
   if (__builtin_expect(mcclProfiler != NULL, 0) && (mcclProfilerApiState.eActivationMask & p2pApiMask)) {
     mcclProfiler->startEvent(info->comm->profilerContext, &mcclProfilerApiState.p2pApiEventHandle, &eDescr);
@@ -278,6 +288,13 @@ mcclResult_t mcclProfilerStartP2pApiEvent(struct mcclInfo *info, bool isGraphCap
 }
 
 mcclResult_t mcclProfilerStopP2pApiEvent() {
+  if (mcclProfilerApiState.ebpfApiActive && mcclProfilerApiState.ebpfApiKind == 0) {
+    MCCL_EBPF_USDT_PROBE4(api_end, mcclProfilerApiState.ebpfApiCommHash,
+                          mcclProfilerApiState.ebpfApiRank,
+                          mcclProfilerApiState.ebpfApiOpSeq,
+                          mcclProfilerApiState.ebpfApiKind);
+    mcclProfilerApiState.ebpfApiActive = false;
+  }
   if (__builtin_expect(mcclProfiler != NULL, 0) && mcclProfilerApiState.p2pApiEventHandle) {
     mcclProfiler->stopEvent(mcclProfilerApiState.p2pApiEventHandle);
     mcclProfilerApiState.p2pApiEventHandle = nullptr;
@@ -295,6 +312,15 @@ mcclResult_t mcclProfilerStartCollApiEvent(struct mcclInfo *info, bool isGraphCa
   eDescr.collApi.stream = (void *) info->stream;
   eDescr.collApi.root = info->root;
   eDescr.collApi.graphCaptured = isGraphCaptured;
+  mcclProfilerApiState.ebpfApiCommHash = info->comm->commHash;
+  mcclProfilerApiState.ebpfApiRank = info->comm->rank;
+  mcclProfilerApiState.ebpfApiOpSeq = info->comm->opCount;
+  mcclProfilerApiState.ebpfApiKind = 1;
+  mcclProfilerApiState.ebpfApiActive = true;
+  MCCL_EBPF_USDT_PROBE9(api_begin, info->comm->commHash, info->comm->rank,
+                        info->comm->opCount, mcclProfilerApiState.ebpfApiKind,
+                        info->coll, info->count, info->datatype, info->root,
+                        isGraphCaptured);
   int collApiMask = mcclProfileCollApi | mcclProfileColl | mcclProfileProxyOp | mcclProfileProxyStep | mcclProfileKernelCh | mcclProfileNetPlugin;
   if (__builtin_expect(mcclProfiler != NULL, 0) && (mcclProfilerApiState.eActivationMask & collApiMask)) {
     mcclProfiler->startEvent(info->comm->profilerContext, &mcclProfilerApiState.collApiEventHandle, &eDescr);
@@ -303,6 +329,13 @@ mcclResult_t mcclProfilerStartCollApiEvent(struct mcclInfo *info, bool isGraphCa
 }
 
 mcclResult_t mcclProfilerStopCollApiEvent() {
+  if (mcclProfilerApiState.ebpfApiActive && mcclProfilerApiState.ebpfApiKind == 1) {
+    MCCL_EBPF_USDT_PROBE4(api_end, mcclProfilerApiState.ebpfApiCommHash,
+                          mcclProfilerApiState.ebpfApiRank,
+                          mcclProfilerApiState.ebpfApiOpSeq,
+                          mcclProfilerApiState.ebpfApiKind);
+    mcclProfilerApiState.ebpfApiActive = false;
+  }
   if (__builtin_expect(mcclProfiler != NULL, 0) && mcclProfilerApiState.collApiEventHandle) {
     mcclProfiler->stopEvent(mcclProfilerApiState.collApiEventHandle);
   }
@@ -506,6 +539,10 @@ mcclResult_t mcclProfilerStartProxyOpEvent(int s, struct mcclProxyArgs* args) {
 mcclResult_t mcclProfilerStopProxyOpEvent(int s, struct mcclProxyArgs* args) {
   TIME_START_EVENT(proxyOpStop);
   struct mcclProxySubArgs* sub = &args->subs[s];
+  MCCL_EBPF_USDT_PROBE9(proxy_op_end, sub->rank, args->opCount, s,
+                        sub->channelId, sub->peer,
+                        args->pattern == mcclPatternRecv ? 0 : 1,
+                        sub->nbytes, sub->workCounter, 0);
   if (__builtin_expect(mcclProfiler != NULL, 0) && sub->opEventHandle) {
     mcclProfiler->stopEvent(sub->opEventHandle);
     sub->opEventHandle = NULL;

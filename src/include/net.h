@@ -36,6 +36,6 @@ mcclResult_t mcclGpuGdrSupport(struct mcclComm* comm, int* gdrSupport);
 extern mcclNet_t mcclNetIb;
 extern mcclNet_t mcclNetSocket;
 extern mcclGin_t mcclGinIbGdaki;
-extern mcclGin_t mcclGinIbProxy;
+extern mcclGin_t mcclGinProxy;
 
 #endif

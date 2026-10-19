@@ -43,8 +43,8 @@ __global__ void GinFlushAsyncSmokeKernel(mcclWindow_t putSrcWin,
           mcclGin_None{}, mcclGin_None{}, mcclCoopCta{});
 
   gin.get(world, peer,
-          getDstWin, 0,
           getSrcWin, 0,
+          getDstWin, 0,
           sizeof(int),
           mcclCoopCta{});
 

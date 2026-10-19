@@ -8,6 +8,9 @@ set(MISC_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/musawrap.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/param.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/param_api.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/encryption.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/collconfig.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/collectives_config.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/param_registry.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/ipcsocket.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/utils.cc

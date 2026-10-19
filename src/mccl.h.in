@@ -36,11 +36,13 @@ extern "C" {
 
 #include <limits.h>
 #include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
 
 /* Opaque handle to communicator */
 typedef struct mcclComm* mcclComm_t;
 typedef struct mcclWindow_vidmem* mcclWindow_t;
-typedef struct mcclParamHandle mcclParamHandle_t;
+typedef struct mcclParamHandle* mcclParamHandle_t;
 struct mcclMultimemHandle {
   void* mcBasePtr;
 };
@@ -60,7 +62,8 @@ typedef enum { mcclSuccess                 =  0,
                mcclInvalidUsage            =  5,
                mcclRemoteError             =  6,
                mcclInProgress              =  7,
-               mcclNumResults              =  8 } mcclResult_t;
+               mcclTimeout                 =  8,
+               mcclNumResults              =  9 } mcclResult_t;
 
 #define MCCL_CONFIG_UNDEF_INT INT_MIN
 #define MCCL_CONFIG_UNDEF_PTR NULL
@@ -71,6 +74,8 @@ typedef enum { mcclSuccess                 =  0,
 #define MCCL_WIN_DEFAULT 0x00
 #define MCCL_WIN_COLL_SYMMETRIC 0x01
 #define MCCL_WIN_STRICT_ORDERING 0x02
+#define MCCL_WIN_GIN_ONLY 0x04
+#define MCCL_WIN_CFT_COUNTED 0x08
 
 #define MCCL_WIN_REQUIRED_ALIGNMENT 4096
 
@@ -82,31 +87,72 @@ typedef enum {
   MCCL_GIN_TYPE_NONE = 0,
   MCCL_GIN_TYPE_PROXY = 2,
   MCCL_GIN_TYPE_GDAKI = 3,
+  MCCL_GIN_TYPE_GPI = 4,
+  MCCL_GIN_TYPE_EFA_GDA = 5,
+  MCCL_GIN_MAX_TYPES = 6,
 } mcclGinType_t;
 
-/* Communicator capability query (host). Initialize with MCCL_COMM_PROPERTIES_INITIALIZER. */
+/* Resolved GIN submission path selected while creating the device context. AUTO means no fixed
+ * compile-time specialization was selected, for example because the GIN backend is proxy-based. */
+typedef enum {
+  MCCL_GIN_SUBMISSION_MODE_AUTO = 0,
+  MCCL_GIN_SUBMISSION_MODE_RING_ONLY = 1,
+} mcclGinSubmissionMode_t;
+
+typedef enum {
+  MCCL_GIN_CONNECTION_NONE,
+  MCCL_GIN_CONNECTION_FULL,
+  MCCL_GIN_CONNECTION_RAIL,
+  MCCL_GIN_CONNECTION_CUSTOM_STRIDE,
+} mcclGinConnectionType_t;
+
 typedef struct mcclCommProperties {
+  /* internal use only */
   size_t size;
   unsigned int magic;
   unsigned int version;
+
+  /* attributes for users. */
   int rank;
   int nRanks;
   int musaDev;
   int nvmlDev;
-  int deviceApiSupport;
-  int multimemSupport;
+  bool deviceApiSupport;
+  bool multimemSupport;
   mcclGinType_t ginType;
   int nLsaTeams;
-  int hostRmaSupport;
+  bool hostRmaSupport;
   mcclGinType_t railedGinType;
+  uint64_t commHash;
+  int ginMinStride;
+  mcclGinConnectionType_t ginConnectionType;
+  bool ginSupport[64]; // ginSupport[i] is true if gin type i is supported
+  size_t devCommRuntimeVersionSize;
+  bool cftSupport;
+  bool cftMulticastSupport;
+  bool cftCountedSupport;
+  // MCCL capability extension; the NCCL 2.32 prefix ends at the next 8-byte boundary.
+  char _mcclCapabilityPadding[5];
+  int ginSupportsStrongSignals;
+  int ginSupportsVASignals;
+  int ginSupportsCustomStride;
+  int ginBackendVersion;
+  int ginRankStride;
+  int ginFlushesAllPutsOnAnySignal;
+  int ginSupportsCFT;
 } mcclCommProperties;
+typedef mcclCommProperties mcclCommProperties_t;
 
-#define MCCL_COMM_PROPERTIES_INITIALIZER { \
-  sizeof(mcclCommProperties), \
-  MCCL_API_MAGIC, \
-  MCCL_VERSION(MCCL_MAJOR, MCCL_MINOR, MCCL_PATCH), \
-  0, 0, 0, 0, 0, 0, MCCL_GIN_TYPE_NONE, 0, 0, MCCL_GIN_TYPE_NONE \
-}
+#define MCCL_COMM_PROPERTIES_V1_SIZE offsetof(mcclCommProperties, ginSupportsStrongSignals)
+#define MCCL_COMM_PROPERTIES_V2_SIZE sizeof(mcclCommProperties)
+#define MCCL_COMM_PROPERTIES_V2_MIN_VERSION MCCL_VERSION(2, 32, 3)
+
+#define MCCL_COMM_PROPERTIES_INITIALIZER \
+  { \
+    sizeof(mcclCommProperties_t),                  /* size */ \
+    MCCL_API_MAGIC,                                /* magic */ \
+    MCCL_VERSION_CODE,                             /* version */ \
+  }
 
 /* MCCL performance policy */
 #define MCCL_CTA_POLICY_DEFAULT 0x00
@@ -120,9 +166,29 @@ typedef struct mcclCommProperties {
 /* mcclCommRevoke flags */
 #define MCCL_REVOKE_DEFAULT 0x00 /* reserved for future use; must be 0 */
 
-/* Communicator configuration. Users can assign value to attributes to specify the
- * behavior of a communicator. */
-typedef struct mcclConfig {
+typedef enum {
+  mcclHostCftDefault = MCCL_CONFIG_UNDEF_INT,
+  mcclHostCftEnable = 1,
+  mcclHostCftDisable = 2,
+  mcclHostCftFallback = 3
+} mcclHostCftMode_t;
+
+/* Host MTLS component-disable flags. Individual component flags may be combined. */
+typedef enum {
+  mcclMtlsHostModeDefault = MCCL_CONFIG_UNDEF_INT, /* library default */
+  mcclMtlsHostModeEnable = 0,                      /* enable all host MTLS components */
+  mcclMtlsHostModeDisableTransport = 1 << 0,       /* disable MTLS transport and registered-buffer optimization */
+  mcclMtlsHostModeDisableSymmetricMultimem = 1 << 1, /* disable multimem in internal symmetric kernels and CE */
+  mcclMtlsHostModeDisable = INT_MAX,               /* disable all present and future host MTLS components */
+} mcclMtlsHostMode_t;
+
+/* Public config schema version is independent of the MCCL release version. */
+#define MCCL_CONFIG_VERSION MCCL_VERSION(2, 32, 3)
+
+/* Communicator configuration. Initialize with MCCL_CONFIG_INITIALIZER.
+ * The six fields following maxP2pPeers are ABI-only in this MR; explicit values
+ * return mcclInvalidUsage until their runtime support is implemented. */
+typedef struct mcclConfig_v23100 {
   /* attributes that users should never touch. */
   size_t size;
   unsigned int magic;
@@ -142,17 +208,23 @@ typedef struct mcclConfig {
   int mtlsCTAs;
   int nChannelsPerNetPeer;
   int mtlinkCentricSched;
-  int numRmaCtx;
   int graphUsageMode;
+  int numRmaCtx;
   int maxP2pPeers;
+  int graphStreamOrdering;
+  int launchOrderImplicit;
+  int numRmaSig;
+  int rmaEagerInit;
+  int hostCftMode;
+  int mtlsHostMode;
 } mcclConfig_t;
 
 /* Config initializer must be assigned to initialize config structure when it is created.
  * Not initialized config will result in MCCL error. */
 #define MCCL_CONFIG_INITIALIZER {                                       \
-  sizeof(mcclConfig_t), /* size */                                      \
-  0xcafebeef,           /* magic */                                     \
-  MCCL_VERSION(MCCL_MAJOR, MCCL_MINOR, MCCL_PATCH), /* version */       \
+  sizeof(mcclConfig_t),                     /* size */                  \
+  MCCL_API_MAGIC,                           /* magic */                 \
+  MCCL_CONFIG_VERSION,                     /* version */               \
   MCCL_CONFIG_UNDEF_INT,                    /* blocking */              \
   MCCL_CONFIG_UNDEF_INT,                    /* cgaClusterSize */        \
   MCCL_CONFIG_UNDEF_INT,                    /* minCTAs */               \
@@ -167,9 +239,81 @@ typedef struct mcclConfig {
   MCCL_CONFIG_UNDEF_INT,                    /* mtlsCTAs */              \
   MCCL_CONFIG_UNDEF_INT,                    /* nChannelsPerNetPeer */   \
   MCCL_CONFIG_UNDEF_INT,                    /* mtlinkCentricSched */    \
-  MCCL_CONFIG_UNDEF_INT,                    /* numRmaCtx */             \
   MCCL_CONFIG_UNDEF_INT,                    /* graphUsageMode */        \
+  MCCL_CONFIG_UNDEF_INT,                    /* numRmaCtx */             \
   MCCL_CONFIG_UNDEF_INT,                    /* maxP2pPeers */           \
+  MCCL_CONFIG_UNDEF_INT,                    /* graphStreamOrdering */   \
+  MCCL_CONFIG_UNDEF_INT,                    /* launchOrderImplicit */   \
+  MCCL_CONFIG_UNDEF_INT,                    /* numRmaSig */             \
+  MCCL_CONFIG_UNDEF_INT,                    /* rmaEagerInit */          \
+  MCCL_CONFIG_UNDEF_INT,                    /* hostCftMode */           \
+  MCCL_CONFIG_UNDEF_INT,                    /* mtlsHostMode */          \
+}
+
+/* Encryption interface. PSK mode requires a future transport implementation and
+ * currently returns mcclInvalidUsage; NONE (or a NULL config) succeeds. */
+typedef enum {
+  MCCL_ENCRYPTION_MODE_NONE = 0,                        // plaintext
+  MCCL_ENCRYPTION_MODE_PSK = 1                          // PSK is set
+} mcclEncryptionMode_t;
+
+typedef struct mcclEncryptionConfig_v23200 {
+  /* attributes that users should never touch. */
+  size_t size;
+  unsigned int magic;
+  unsigned int version;
+  /* attributes that users are able to customize. */
+  int mode;
+  const char* psk;
+} mcclEncryptionConfig_t;
+
+#define MCCL_ENCRYPTION_CONFIG_INITIALIZER {                            \
+  sizeof(mcclEncryptionConfig_t),           /* size */                  \
+  MCCL_API_MAGIC,                           /* magic */                 \
+  MCCL_CONFIG_VERSION,                     /* version */               \
+  MCCL_ENCRYPTION_MODE_NONE,                /* encryption mode */       \
+  MCCL_CONFIG_UNDEF_PTR,                    /* tls psk */               \
+}
+
+mcclResult_t  mcclSetEncryption(const mcclEncryptionConfig_t* config);
+mcclResult_t pmcclSetEncryption(const mcclEncryptionConfig_t* config);
+
+/* Vendor options form an unordered, non-circular list with unique keys.
+ * No MCCL vendor options are defined yet; extensions are ignored, as in NCCL. */
+typedef struct mcclConfigExt {
+  struct mcclConfigExt* next;
+  struct { int vendorId; int optionId; } key;
+  union { int i; const char* s; void* raw; } val;
+} mcclConfigExt_t;
+
+/* Per-call configuration, mapped from NCCL 2.32.3. Use identical settings on
+ * every rank. The caller owns config, strings, extensions and the event.
+ * Keep them valid throughout the call (and the event through graph replay).
+ * Resource priority is environment > per-call > communicator. */
+typedef struct mcclCollConfig_v23200 {
+  size_t size;
+  unsigned int magic;
+  unsigned int version;
+  mcclConfigExt_t* ext;
+  int minCTAs;
+  int maxCTAs;
+  int mtlsCTAs;
+  int cgaClusterSize;
+  const char* algSelection;
+  int forceAlgSelection;
+  int CTAPolicy;
+  uint64_t userProfilerTag;
+  /* Create with musaEventDisableTiming. At most one non-NULL event per
+   * communicator in a group; all ranks must agree on whether it is set. */
+  musaEvent_t launchCompletionEvent;
+} mcclCollConfig_t;
+
+#define MCCL_COLLCONFIG_INITIALIZER { \
+  sizeof(mcclCollConfig_t), MCCL_API_MAGIC, MCCL_CONFIG_VERSION, \
+  MCCL_CONFIG_UNDEF_PTR, \
+  MCCL_CONFIG_UNDEF_INT, MCCL_CONFIG_UNDEF_INT, \
+  MCCL_CONFIG_UNDEF_INT, MCCL_CONFIG_UNDEF_INT, \
+  MCCL_CONFIG_UNDEF_PTR, 1, MCCL_CONFIG_UNDEF_INT, 0, MCCL_CONFIG_UNDEF_PTR \
 }
 
 /* This struct will be used by mcclGroupSimulateEnd() API to query information about simulation. */
@@ -443,6 +587,11 @@ mcclResult_t pmcclWinGetUserPtr(mcclComm_t comm, mcclWindow_t win, void** outUse
 /* Query communicator capabilities (GIN, device API, etc.). props must use MCCL_COMM_PROPERTIES_INITIALIZER. */
 mcclResult_t mcclCommQueryProperties(mcclComm_t comm, mcclCommProperties* props);
 
+/* Query the resolved submission mode for a GIN connection. Call after the device communicator that
+ * enables GIN has been created. The returned mode can select a device-side kernel specialization. */
+mcclResult_t mcclGinQuerySubmissionMode(mcclComm_t comm, int contextIndex,
+                                        mcclGinSubmissionMode_t* outMode);
+
 /* Host-side LSA pointer for a symmetric window (device mcclWindow_t). */
 mcclResult_t mcclGetLsaDevicePointer(mcclWindow_t win, size_t offset, int lsaRank, void** outPtr);
 mcclResult_t mcclGetPeerDevicePointer(mcclWindow_t win, size_t offset, int peer, void** outPtr);
@@ -450,32 +599,32 @@ mcclResult_t mcclGetMultimemDevicePointer(mcclWindow_t win, size_t offset, mcclM
 mcclResult_t mcclGetLsaMultimemDevicePointer(mcclWindow_t win, size_t offset, void** outPtr);
 
 /* Bind a parameter key such as "MCCL_BUFFSIZE" to an opaque handle. */
-mcclResult_t  mcclParamBind(mcclParamHandle_t** out, const char* key);
-mcclResult_t pmcclParamBind(mcclParamHandle_t** out, const char* key);
+mcclResult_t  mcclParamBind(mcclParamHandle_t* out, const char* key);
+mcclResult_t pmcclParamBind(mcclParamHandle_t* out, const char* key);
 
-mcclResult_t  mcclParamGetI8(mcclParamHandle_t* h, int8_t* out);
-mcclResult_t pmcclParamGetI8(mcclParamHandle_t* h, int8_t* out);
-mcclResult_t  mcclParamGetI16(mcclParamHandle_t* h, int16_t* out);
-mcclResult_t pmcclParamGetI16(mcclParamHandle_t* h, int16_t* out);
-mcclResult_t  mcclParamGetI32(mcclParamHandle_t* h, int32_t* out);
-mcclResult_t pmcclParamGetI32(mcclParamHandle_t* h, int32_t* out);
-mcclResult_t  mcclParamGetI64(mcclParamHandle_t* h, int64_t* out);
-mcclResult_t pmcclParamGetI64(mcclParamHandle_t* h, int64_t* out);
-mcclResult_t  mcclParamGetU8(mcclParamHandle_t* h, uint8_t* out);
-mcclResult_t pmcclParamGetU8(mcclParamHandle_t* h, uint8_t* out);
-mcclResult_t  mcclParamGetU16(mcclParamHandle_t* h, uint16_t* out);
-mcclResult_t pmcclParamGetU16(mcclParamHandle_t* h, uint16_t* out);
-mcclResult_t  mcclParamGetU32(mcclParamHandle_t* h, uint32_t* out);
-mcclResult_t pmcclParamGetU32(mcclParamHandle_t* h, uint32_t* out);
-mcclResult_t  mcclParamGetU64(mcclParamHandle_t* h, uint64_t* out);
-mcclResult_t pmcclParamGetU64(mcclParamHandle_t* h, uint64_t* out);
+mcclResult_t  mcclParamGetI8(mcclParamHandle_t h, int8_t* out);
+mcclResult_t pmcclParamGetI8(mcclParamHandle_t h, int8_t* out);
+mcclResult_t  mcclParamGetI16(mcclParamHandle_t h, int16_t* out);
+mcclResult_t pmcclParamGetI16(mcclParamHandle_t h, int16_t* out);
+mcclResult_t  mcclParamGetI32(mcclParamHandle_t h, int32_t* out);
+mcclResult_t pmcclParamGetI32(mcclParamHandle_t h, int32_t* out);
+mcclResult_t  mcclParamGetI64(mcclParamHandle_t h, int64_t* out);
+mcclResult_t pmcclParamGetI64(mcclParamHandle_t h, int64_t* out);
+mcclResult_t  mcclParamGetU8(mcclParamHandle_t h, uint8_t* out);
+mcclResult_t pmcclParamGetU8(mcclParamHandle_t h, uint8_t* out);
+mcclResult_t  mcclParamGetU16(mcclParamHandle_t h, uint16_t* out);
+mcclResult_t pmcclParamGetU16(mcclParamHandle_t h, uint16_t* out);
+mcclResult_t  mcclParamGetU32(mcclParamHandle_t h, uint32_t* out);
+mcclResult_t pmcclParamGetU32(mcclParamHandle_t h, uint32_t* out);
+mcclResult_t  mcclParamGetU64(mcclParamHandle_t h, uint64_t* out);
+mcclResult_t pmcclParamGetU64(mcclParamHandle_t h, uint64_t* out);
 /* Return the current parameter value as a string representation.
  * The returned pointer is owned by MCCL and remains valid only for a bounded number
  * of subsequent parameter API calls on the same process. */
-mcclResult_t  mcclParamGetStr(mcclParamHandle_t* h, const char** out);
-mcclResult_t pmcclParamGetStr(mcclParamHandle_t* h, const char** out);
-mcclResult_t  mcclParamGet(mcclParamHandle_t* h, void* out, int maxLen, int* len);
-mcclResult_t pmcclParamGet(mcclParamHandle_t* h, void* out, int maxLen, int* len);
+mcclResult_t  mcclParamGetStr(mcclParamHandle_t h, const char** out);
+mcclResult_t pmcclParamGetStr(mcclParamHandle_t h, const char** out);
+mcclResult_t  mcclParamGet(mcclParamHandle_t h, void* out, int maxLen, int* len);
+mcclResult_t pmcclParamGet(mcclParamHandle_t h, void* out, int maxLen, int* len);
 /* Query a parameter by key and return its string representation.
  * The returned pointer is owned by MCCL and remains valid only for a bounded number
  * of subsequent parameter API calls on the same process. */
@@ -834,6 +983,40 @@ mcclResult_t pmcclGroupEnd();
  */
 mcclResult_t  mcclGroupSimulateEnd(mcclSimInfo_t* simInfo);
 mcclResult_t pmcclGroupSimulateEnd(mcclSimInfo_t* simInfo);
+
+/* Per-collective variants. NULL config selects the existing API defaults. */
+mcclResult_t mcclAllReduceConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    mcclRedOp_t op, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t pmcclAllReduceConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    mcclRedOp_t op, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t mcclBroadcastConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    int root, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t pmcclBroadcastConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    int root, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t mcclReduceConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    mcclRedOp_t op, int root, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t pmcclReduceConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    mcclRedOp_t op, int root, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t mcclAllGatherConfig(const void* sendbuff, void* recvbuff, size_t sendcount, mcclDataType_t datatype,
+    mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t pmcclAllGatherConfig(const void* sendbuff, void* recvbuff, size_t sendcount, mcclDataType_t datatype,
+    mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t mcclReduceScatterConfig(const void* sendbuff, void* recvbuff, size_t recvcount, mcclDataType_t datatype,
+    mcclRedOp_t op, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t pmcclReduceScatterConfig(const void* sendbuff, void* recvbuff, size_t recvcount, mcclDataType_t datatype,
+    mcclRedOp_t op, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t mcclAlltoAllConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t pmcclAlltoAllConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t mcclGatherConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    int root, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t pmcclGatherConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    int root, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t mcclScatterConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    int root, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
+mcclResult_t pmcclScatterConfig(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    int root, mcclComm_t comm, musaStream_t stream, const mcclCollConfig_t* config);
 
 /* Convenience function for CE/ACE collectives (sets CTAPolicy = MCCL_CTA_POLICY_ZERO internally) */
 mcclResult_t  mcclAceCommInitRank(mcclComm_t* comm, int nranks, mcclUniqueId commId, int rank);

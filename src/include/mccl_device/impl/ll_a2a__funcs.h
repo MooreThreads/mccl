@@ -60,10 +60,7 @@ MCCL_DEVICE_INLINE void mcclLLA2ASession<Coop>::send(int peer, int elt, T data) 
       "r"(u32[u][0]), "r"(u32[u][1]), "r"(this->epoch)
     );*/
     auto buff_pos = buf + u * this->pitch;
-    volatile_store(u32[u][0], reinterpret_cast<uint32_t*>(buff_pos)+0);
-    volatile_store(this->epoch, reinterpret_cast<uint32_t*>(buff_pos)+1);
-    volatile_store((u32[u][1]), reinterpret_cast<uint32_t*>(buff_pos)+2);
-    volatile_store(this->epoch, reinterpret_cast<uint32_t*>(buff_pos)+3);
+    volatile_store(make_uint4(u32[u][0], this->epoch, u32[u][1], this->epoch), buff_pos);
   }
 }
 #endif
@@ -85,10 +82,7 @@ MCCL_DEVICE_INLINE void mcclLLA2ASession<Coop>::bcast(int elt, T data) {
         "r"(u32[u][0]), "r"(u32[u][1]), "r"(this->epoch)
       );*/
       auto buff_pos = bufmc + u * this->pitch;
-      volatile_store(u32[u][0], reinterpret_cast<uint32_t*>(buff_pos)+0);
-      volatile_store(this->epoch, reinterpret_cast<uint32_t*>(buff_pos)+1);
-      volatile_store((u32[u][1]), reinterpret_cast<uint32_t*>(buff_pos)+2);
-      volatile_store(this->epoch, reinterpret_cast<uint32_t*>(buff_pos)+3);
+      volatile_store(make_uint4(u32[u][0], this->epoch, u32[u][1], this->epoch), buff_pos);
       // TODO We dono't support multimem now.
       // __trap();
     }
@@ -110,10 +104,7 @@ MCCL_DEVICE_INLINE void mcclLLA2ASession<Coop>::bcast(int elt, T data) {
             "r"(u32[u][0]), "r"(u32[u][1]), "r"(this->epoch)
           );*/
           auto buff_pos = buf + u * this->pitch;
-          volatile_store(u32[u][0], reinterpret_cast<uint32_t*>(buff_pos)+0);
-          volatile_store(this->epoch, reinterpret_cast<uint32_t*>(buff_pos)+1);
-          volatile_store((u32[u][1]), reinterpret_cast<uint32_t*>(buff_pos)+2);
-          volatile_store(this->epoch, reinterpret_cast<uint32_t*>(buff_pos)+3);
+          volatile_store(make_uint4(u32[u][0], this->epoch, u32[u][1], this->epoch), buff_pos);
         }
         r += 1;
         if (r == this->team.nRanks) r = 0;
@@ -131,10 +122,7 @@ MCCL_DEVICE_INLINE void mcclLLA2ASession<Coop>::bcast(int elt, T data) {
           "r"(u32[u][0]), "r"(u32[u][1]), "r"(this->epoch)
         );*/
         auto buff_pos = buf + u * this->pitch;
-        volatile_store(u32[u][0], reinterpret_cast<uint32_t*>(buff_pos)+0);
-        volatile_store(this->epoch, reinterpret_cast<uint32_t*>(buff_pos)+1);
-        volatile_store((u32[u][1]), reinterpret_cast<uint32_t*>(buff_pos)+2);
-        volatile_store(this->epoch, reinterpret_cast<uint32_t*>(buff_pos)+3);
+        volatile_store(make_uint4(u32[u][0], this->epoch, u32[u][1], this->epoch), buff_pos);
       }
       r += 1;
       if (r == this->team.nRanks) r = 0;
@@ -161,9 +149,10 @@ MCCL_DEVICE_INLINE void mcclLLA2ASession<Coop>::recvUnrolled(int eltStart, int e
   uint4* buf = (uint4*)mcclGetResourceBufferLocalPointer(this->comm, this->handle.bufHandle);
   buf += this->slotsOffset + eltStart;
 
-  uint4 tmp[MaxEltCount][divUp(sizeof(T), 8)];
+  uint32_t steps = 0;
+  uint4 tmp[MaxEltCount][divUp(sizeof(T), 8)] = {};
   #pragma unroll 1
-  while (true) {
+  while (!mccl::utility::testAbort(this->comm.abortFlag, steps)) {
     #pragma unroll
     for (int u=0; u < MaxEltCount; u++) {
       if (u < MinEltCount || u < eltCount) {
@@ -173,10 +162,7 @@ MCCL_DEVICE_INLINE void mcclLLA2ASession<Coop>::recvUnrolled(int eltStart, int e
             : "=r"(tmp[u][v].x), "=r"(tmp[u][v].y), "=r"(tmp[u][v].z), "=r"(tmp[u][v].w)
             : "l"(buf + u*eltStride + v*this->pitch));*/
           auto buff_pos = buf + u*eltStride + v*this->pitch;
-          tmp[u][v].x = volatile_load(reinterpret_cast<uint32_t*>(buff_pos)+0);
-          tmp[u][v].y= volatile_load(reinterpret_cast<uint32_t*>(buff_pos)+1);
-          tmp[u][v].z = volatile_load(reinterpret_cast<uint32_t*>(buff_pos)+2);
-          tmp[u][v].w = volatile_load(reinterpret_cast<uint32_t*>(buff_pos)+3);
+          tmp[u][v] = volatile_load(buff_pos);
         }
       }
     }

@@ -20,6 +20,7 @@
 #include "profiler.h"
 #include "transport.h"
 #include "cpuset.h"
+#include "usdt.h"
 
 #include <sys/syscall.h>
 #include <assert.h>
@@ -29,6 +30,9 @@
 #include <algorithm>
 
 #define MCCL_MAX_PROXY_CONNECTIONS (MCCL_MAX_LOCAL_RANKS+1)
+// Fail fast on unrecoverable proxy transport errors by default. The environment
+// variable remains an explicit opt-out for staged rollback or diagnosis.
+MCCL_PARAM(ProxyErrorAutoAbort, "PROXY_ERROR_AUTO_ABORT", 1);
 
 enum { proxyRecv=0, proxySend=1 };
 void* mcclProxyServiceUDS(void* _args);
@@ -372,6 +376,7 @@ static mcclResult_t mcclProxyOpToArgs(struct mcclProxyOp* op, struct mcclProxyAr
   sub->connection = op->connection;
   sub->channelId = op->channelId;
   sub->nsteps = op->nsteps;
+  sub->collAPI = op->collAPI;
   sub->nbytes = op->nbytes;
   sub->chunkSize = op->chunkSize;
   sub->offset = 0;
@@ -431,7 +436,13 @@ static mcclResult_t mcclProxyOpToArgs(struct mcclProxyOp* op, struct mcclProxyAr
   args->progress = op->connection->tcomm->proxyProgress;
   args->proxyAppendPtr = op->connection->proxyAppendPtr;
 exit:
-  if (args->pattern != mcclPatternProfiler) mcclProfilerStartProxyOpEvent(subIndex, args);
+  if (args->pattern != mcclPatternProfiler) {
+    mcclProfilerStartProxyOpEvent(subIndex, args);
+    MCCL_EBPF_USDT_PROBE9(proxy_op_begin, sub->rank, args->opCount, subIndex,
+                          sub->channelId, sub->peer,
+                          args->pattern == mcclPatternRecv ? 0 : 1,
+                          sub->nbytes, sub->workCounter, sub->nsteps);
+  }
   return mcclSuccess;
 }
 
@@ -758,6 +769,42 @@ static mcclResult_t removeOp(struct mcclProxyProgressState* state, struct mcclPr
   return mcclSuccess;
 }
 
+static void publishProxyConnectionError(struct mcclProxyState* proxyState, struct mcclProxyArgs* op, mcclResult_t ret) {
+  bool hasAttributedConnection = false;
+  for (int s = 0; s < op->nsubs; s++) {
+    struct mcclProxyConnection* connection = op->subs[s].connection;
+    if (connection && __atomic_load_n(&connection->asyncResult, __ATOMIC_ACQUIRE) != mcclSuccess) {
+      hasAttributedConnection = true;
+      break;
+    }
+  }
+  for (int s = 0; s < op->nsubs; s++) {
+    struct mcclProxyConnection* connection = op->subs[s].connection;
+    if (connection == nullptr) continue;
+    if (hasAttributedConnection && __atomic_load_n(&connection->asyncResult, __ATOMIC_ACQUIRE) == mcclSuccess) continue;
+    mcclResult_t expected = mcclSuccess;
+    __atomic_compare_exchange_n(&connection->asyncResult, &expected, ret, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&connection->errorPublished, 1, __ATOMIC_ACQ_REL) != 0) continue;
+    struct mcclProxyOpsPool* pool = proxyState->progressState.opsPool;
+    if (pool == nullptr) {
+      __atomic_store_n(&proxyState->asyncResult, ret, __ATOMIC_RELEASE);
+      continue;
+    }
+    int index = __atomic_fetch_add(&pool->connectionErrorCount, 1, __ATOMIC_ACQ_REL);
+    if (index < MCCL_PROXY_CONNECTION_ERROR_CAPACITY) {
+      pool->connectionErrors[index].result = __atomic_load_n(&connection->asyncResult, __ATOMIC_ACQUIRE);
+      __atomic_store_n(&pool->connectionErrors[index].connection, (uintptr_t)connection, __ATOMIC_RELEASE);
+      INFO(MCCL_ALL, "Proxy connection %p published async error %d (rank=%d peer=%d channel=%d)",
+           connection, pool->connectionErrors[index].result, op->subs[s].rank, op->subs[s].peer, op->subs[s].channelId);
+    } else {
+      __atomic_store_n(&proxyState->asyncResult, ret, __ATOMIC_RELEASE);
+    }
+  }
+  if (mcclParamProxyErrorAutoAbort() && proxyState->abortFlagDev != nullptr) {
+    __atomic_store_n(proxyState->abortFlagDev, 1, __ATOMIC_RELEASE);
+  }
+}
+
 static mcclResult_t progressOps(struct mcclProxyState* proxyState, struct mcclProxyProgressState* state, struct mcclProxyArgs* opStart, int* idle) {
   struct mcclProxyArgs* prevOp = NULL;
   struct mcclProxyArgs* op = opStart;
@@ -765,12 +812,21 @@ static mcclResult_t progressOps(struct mcclProxyState* proxyState, struct mcclPr
   while (op) {
     if (op->state == mcclProxyOpNone) return mcclInternalError;
     TIME_START(0); TIME_START(1);
-    mcclResult_t ret = op->progress(proxyState, op);
+    mcclResult_t ret = mcclSuccess;
+    for (int s = 0; s < op->nsubs; s++) {
+      if (op->subs[s].connection) {
+        ret = __atomic_load_n(&op->subs[s].connection->asyncResult, __ATOMIC_ACQUIRE);
+        if (ret != mcclSuccess) break;
+      }
+    }
+    if (ret == mcclSuccess) ret = op->progress(proxyState, op);
     if (op->idle) { TIME_STOP(1); TIME_CANCEL(0); } else { TIME_CANCEL(1); TIME_STOP(0); }
     *idle &= op->idle;
     if (op->state == mcclProxyOpNone || ret != mcclSuccess) {
-      //track first error that occured
-      if (ret != mcclSuccess && status == mcclSuccess) status = ret;
+      if (ret != mcclSuccess) {
+        if (mcclParamProxyErrorAutoAbort()) publishProxyConnectionError(proxyState, op, ret);
+        else if (status == mcclSuccess) status = ret;
+      }
       TIME_START(2);
       MCCLCHECK(removeOp(state, &op, &prevOp));
       TIME_STOP(2);
@@ -801,8 +857,14 @@ static mcclResult_t mcclProxyGetPostedOps(struct mcclProxyState* proxyState, int
     if (pool->nextOps == -1 && !state->stop) {
       mcclProfilerStartProxyCtrlEvent(proxyState->profilerContext, &eHandle);
       mcclProfilerRecordProxyCtrlEventState(eHandle, 0, mcclProfilerProxyCtrlSleep);
+      MCCL_EBPF_USDT_PROBE7(proxy_state, proxyState->tpRank, proxyState->ebpfCommHash, 0,
+                            proxyState->musaDev, mcclProfilerProxyCtrlSleep,
+                            state->active != nullptr, 0);
       pthread_cond_wait(&pool->cond, &pool->mutex);
       mcclProfilerRecordProxyCtrlEventState(eHandle, 0, mcclProfilerProxyCtrlWakeup);
+      MCCL_EBPF_USDT_PROBE7(proxy_state, proxyState->tpRank, proxyState->ebpfCommHash, 0,
+                            proxyState->musaDev, mcclProfilerProxyCtrlWakeup,
+                            state->active != nullptr, 0);
       mcclProfilerStopProxyCtrlEvent(eHandle);
     }
   }
@@ -813,6 +875,9 @@ static mcclResult_t mcclProxyGetPostedOps(struct mcclProxyState* proxyState, int
 process_nextops:
   mcclProfilerStartProxyCtrlEvent(proxyState->profilerContext, &eHandle);
   mcclProfilerRecordProxyCtrlEventState(eHandle, 0, mcclProfilerProxyCtrlAppend);
+  MCCL_EBPF_USDT_PROBE7(proxy_state, proxyState->tpRank, proxyState->ebpfCommHash, 0,
+                        proxyState->musaDev, mcclProfilerProxyCtrlAppend,
+                        state->active != nullptr, 0);
   TIME_START(2);
   int freeOp[MCCL_MAX_PROXY_CONNECTIONS];
   int freeOpEnd[MCCL_MAX_PROXY_CONNECTIONS];
@@ -859,6 +924,9 @@ process_nextops:
     } while (swap != oldFree);
   }
   mcclProfilerRecordProxyCtrlEventState(eHandle, *added, mcclProfilerProxyCtrlAppendEnd);
+  MCCL_EBPF_USDT_PROBE7(proxy_state, proxyState->tpRank, proxyState->ebpfCommHash, 0,
+                        proxyState->musaDev, mcclProfilerProxyCtrlAppendEnd,
+                        state->active != nullptr, *added);
   mcclProfilerStopProxyCtrlEvent(eHandle);
   TIME_STOP(2);
   return mcclSuccess;
@@ -888,7 +956,7 @@ static int setProxyThreadContext(struct mcclProxyState* proxyState) {
   if (createThreadContext) {
     if (proxyState->musaCtx == NULL) {
       if (MUPFN(muCtxCreate(&proxyState->musaCtx,
-                            NULL, 0, MU_CTX_SCHED_SPIN|MU_CTX_MAP_HOST, proxyState->musaDev)) != MUSA_SUCCESS) {
+                            MU_CTX_SCHED_SPIN|MU_CTX_MAP_HOST, proxyState->musaDev)) != MUSA_SUCCESS) {
         WARN("Failed to create MUSA context on device %d", proxyState->musaDev);
         createThreadContext = 0;
         goto exit;
@@ -909,6 +977,20 @@ exit:
 // Set to SIGUSR1 or SIGUSR2 to help debug proxy state during hangs
 MCCL_PARAM(ProxyDumpSignal, "PROXY_DUMP_SIGNAL", -1);
 MCCL_PARAM(ProgressAppendOpFreq, "PROGRESS_APPENDOP_FREQ", 8);
+
+static inline void publishProxyAsyncError(struct mcclProxyState* proxyState, mcclResult_t ret) {
+  if (!mcclParamProxyErrorAutoAbort()) {
+    __atomic_store_n(&proxyState->asyncResult, ret, __ATOMIC_RELEASE);
+    return;
+  }
+  mcclResult_t expected = mcclSuccess;
+  bool firstError = __atomic_compare_exchange_n(&proxyState->asyncResult, &expected, ret, false,
+                                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  if (firstError && proxyState->abortFlagDev != nullptr) {
+    __atomic_store_n(proxyState->abortFlagDev, 1, __ATOMIC_RELEASE);
+    INFO(MCCL_ALL, "Proxy published async error %d and requested device abort", ret);
+  }
+}
 
 static cpu_set_t proxyCpuset;
 static pthread_once_t proxyCpusetOnce = PTHREAD_ONCE_INIT;
@@ -968,7 +1050,7 @@ void* mcclProxyProgress(void *proxyState_) {
     int idle = 1;
     mcclResult_t ret = progressOps(proxyState, state, state->active, &idle);
     if (ret != mcclSuccess) {
-      __atomic_store_n(&proxyState->asyncResult, ret, __ATOMIC_RELEASE);
+      publishProxyAsyncError(proxyState, ret);
       INFO(MCCL_ALL,"%s:%d -> %d [Progress Thread]", __FILE__, __LINE__, ret);
       break;
     }
@@ -977,6 +1059,16 @@ void* mcclProxyProgress(void *proxyState_) {
       mcclProfilerStartProxyCtrlEvent(proxyState->profilerContext, &eHandle);
       if (lastIdle == 0 && idle == 1) mcclProfilerRecordProxyCtrlEventState(eHandle, 0, mcclProfilerProxyCtrlIdle);
       if (lastIdle == 1 && idle == 0) mcclProfilerRecordProxyCtrlEventState(eHandle, 0, mcclProfilerProxyCtrlActive);
+      if (lastIdle == 0 && idle == 1) {
+        MCCL_EBPF_USDT_PROBE7(proxy_state, proxyState->tpRank, proxyState->ebpfCommHash, 0,
+                              proxyState->musaDev, mcclProfilerProxyCtrlIdle,
+                              state->active != nullptr, 0);
+      }
+      if (lastIdle == 1 && idle == 0) {
+        MCCL_EBPF_USDT_PROBE7(proxy_state, proxyState->tpRank, proxyState->ebpfCommHash, 0,
+                              proxyState->musaDev, mcclProfilerProxyCtrlActive,
+                              state->active != nullptr, 0);
+      }
       mcclProfilerStopProxyCtrlEvent(eHandle);
     }
     if (idle || !state->active || (++proxyOpAppendCounter == mcclParamProgressAppendOpFreq())) {
@@ -986,7 +1078,7 @@ void* mcclProxyProgress(void *proxyState_) {
       ret = mcclProxyGetPostedOps(proxyState, &added);
       if (added) { TIME_STOP(3); } else { TIME_CANCEL(3); }
       if (ret != mcclSuccess) {
-        __atomic_store_n(&proxyState->asyncResult, ret, __ATOMIC_RELEASE);
+        publishProxyAsyncError(proxyState, ret);
         INFO(MCCL_ALL,"%s:%d -> %d [Progress Thread]", __FILE__, __LINE__, ret);
       }
       if (added == 0) {
@@ -1173,6 +1265,45 @@ mcclResult_t mcclProxyConnect(struct mcclComm* comm, int transport, int send, in
   }
   proxyConn->initialized = true;
   INFO(MCCL_NET|MCCL_PROXY, "Connected to proxy localRank %d -> connection %p", proxyConn->tpLocalRank, proxyConn->connection);
+  return mcclSuccess;
+}
+
+static mcclResult_t proxyConnectorAsyncError(struct mcclComm* comm, struct mcclProxyConnector* proxyConn) {
+  if (!proxyConn->initialized || proxyConn->connection == nullptr || comm->proxyState->proxyOps == nullptr) return mcclSuccess;
+  struct mcclProxyOps* proxyOps = comm->proxyState->proxyOps + proxyConn->tpLocalRank;
+  struct mcclProxyOpsPool* pool = proxyOps->pool;
+  if (pool == nullptr) return mcclSuccess;
+  int count = __atomic_load_n(&pool->connectionErrorCount, __ATOMIC_ACQUIRE);
+  count = std::min(count, MCCL_PROXY_CONNECTION_ERROR_CAPACITY);
+  uintptr_t connection = (uintptr_t)proxyConn->connection;
+  for (int i = 0; i < count; i++) {
+    if (__atomic_load_n(&pool->connectionErrors[i].connection, __ATOMIC_ACQUIRE) == connection)
+      return pool->connectionErrors[i].result;
+  }
+  return mcclSuccess;
+}
+
+mcclResult_t mcclProxyGetAsyncError(struct mcclComm* comm, mcclResult_t* asyncError) {
+  *asyncError = mcclSuccess;
+  if (comm->proxyState == nullptr) return mcclSuccess;
+  *asyncError = __atomic_load_n(&comm->proxyState->asyncResult, __ATOMIC_ACQUIRE);
+  if (*asyncError != mcclSuccess || !mcclParamProxyErrorAutoAbort()) return mcclSuccess;
+  if (comm->finalizeCalled) return mcclSuccess;
+  for (int c = 0; c < comm->nChannels && *asyncError == mcclSuccess; c++) {
+    struct mcclChannel* channel = comm->channels + c;
+    if (channel->id == -1 || channel->peers == nullptr) continue;
+    for (int r = 0; r < comm->nRanks && *asyncError == mcclSuccess; r++) {
+      struct mcclChannelPeer* peer = channel->peers[r];
+      if (peer == nullptr) continue;
+      for (int b = 0; b < MCCL_MAX_CONNS; b++) {
+        *asyncError = proxyConnectorAsyncError(comm, &peer->send[b].proxyConn);
+        if (*asyncError == mcclSuccess) *asyncError = proxyConnectorAsyncError(comm, &peer->recv[b].proxyConn);
+        if (*asyncError != mcclSuccess) break;
+      }
+    }
+  }
+  if (*asyncError != mcclSuccess && comm->abortFlagDev != nullptr)
+    __atomic_store_n(comm->abortFlagDev, 1, __ATOMIC_RELEASE);
   return mcclSuccess;
 }
 
@@ -1868,6 +1999,7 @@ mcclResult_t mcclProxyCreate(struct mcclComm* comm) {
     proxyState->tpLocalnRanks = comm->localRanks;
     proxyState->musaDev = comm->musaDev;
     proxyState->abortFlag = comm->abortFlag;
+    proxyState->abortFlagDev = comm->abortFlagDev;
     proxyState->p2pnChannels = comm->p2pnChannels;
     proxyState->p2pChunkSize = comm->p2pChunkSize;
     proxyState->nChannels = comm->nChannels;
@@ -1879,6 +2011,7 @@ mcclResult_t mcclProxyCreate(struct mcclComm* comm) {
     proxyState->netContext = comm->netContext;
     proxyState->collNetContext = comm->collNetContext;
     proxyState->profilerContext = comm->profilerContext;
+    proxyState->ebpfCommHash = comm->commHash;
     proxyState->directMode = comm->directMode;
     memcpy(proxyState->buffSizes, comm->buffSizes, sizeof(comm->buffSizes));
 

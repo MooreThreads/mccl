@@ -99,6 +99,7 @@ struct sendNetResources {
   int tpRank;
   int tpLocalRank;
   int tpRemoteRank;
+  bool sameNode;
   int netDev;
   enum mcclTopoGdrMode useGdr;
   int useDmaBuf;
@@ -169,11 +170,15 @@ static mcclResult_t canConnect(int* ret, struct mcclComm* comm, struct mcclTopoG
 
 MCCL_PARAM(NetSharedBuffers, "NET_SHARED_BUFFERS", 0);
 MCCL_PARAM(NetSharedComms, "NET_SHARED_COMMS", 0);
+// Gather fans remote senders into one root NET endpoint. Limit in-flight
+// SIMPLE sends per inter-node connection; the FIFO still has MCCL_STEPS slots.
+static constexpr int kGatherNetTxWindow = 1;
 
 struct setupReq {
   int tpRank;
   int tpLocalRank;
   int tpRemoteRank;
+  bool sameNode;
   int shared;
   int netDev;
   enum mcclTopoGdrMode useGdr;
@@ -314,6 +319,7 @@ static mcclResult_t sendSetup(struct mcclComm* comm, struct mcclTopoGraph* graph
   req.tpLocalRank = comm->topParentLocalRanks[comm->localRank];
   req.tpRank = comm->topParentRanks[myInfo->rank];
   req.tpRemoteRank = comm->topParentRanks[peerInfo->rank];
+  req.sameNode = myInfo->hostHash == peerInfo->hostHash;
   MCCLCHECK(mcclProxyCallBlocking(comm, &send->proxyConn, mcclProxyMsgSetup, &req, sizeof(req), NULL, 0));
 
   if (proxyRank == myInfo->rank) {
@@ -734,6 +740,7 @@ static mcclResult_t sendProxySetup(struct mcclProxyConnection* connection, struc
   resources->tpRank = req->tpRank;
   resources->tpLocalRank = req->tpLocalRank;
   resources->tpRemoteRank = req->tpRemoteRank;
+  resources->sameNode = req->sameNode;
   resources->netDev = req->netDev;
   resources->shared = connection->shared = req->shared;
   resources->useGdr = req->useGdr;
@@ -1365,7 +1372,11 @@ static mcclResult_t sendProxyProgress(struct mcclProxyState* proxyState, struct 
         continue;
       }
       // Check whether we received data from the GPU and send it to the network
-      if (sub->transmitted < sub->posted && sub->transmitted < sub->done + MCCL_STEPS) {
+      int sendWindow = MCCL_STEPS;
+      if (!resources->sameNode && sub->collAPI == mcclFuncGather && p == MCCL_PROTO_SIMPLE) {
+        sendWindow = std::min(kGatherNetTxWindow, MCCL_STEPS);
+      }
+      if (sub->transmitted < sub->posted && sub->transmitted < sub->done + sendWindow) {
         int buffSlot = (sub->base+sub->transmitted)%MCCL_STEPS;
         volatile uint64_t* recvTail = &resources->recvMem->tail;
         uint64_t tail = sub->base + sub->transmitted;
@@ -1436,7 +1447,11 @@ static mcclResult_t sendProxyProgress(struct mcclProxyState* proxyState, struct 
         int done;
         int size;
         int buffSlot = (sub->base+sub->done)%MCCL_STEPS;
-        MCCLCHECK(proxyState->mcclNet->test(sub->requests[buffSlot], &done, &size));
+        mcclResult_t testResult = proxyState->mcclNet->test(sub->requests[buffSlot], &done, &size);
+        if (testResult != mcclSuccess) {
+          __atomic_store_n(&sub->connection->asyncResult, testResult, __ATOMIC_RELEASE);
+          return testResult;
+        }
         if (done) {
           // Make sure size is reset to -1 before we update the head.
           connFifo[buffSlot].size = -1;
@@ -1604,7 +1619,13 @@ static mcclResult_t recvProxyProgress(struct mcclProxyState* proxyState, struct 
         int sizes[MCCL_PROXY_MAX_SUBS];
         void* mhandles[MCCL_PROXY_MAX_SUBS];
         for (int i=0; i<MCCL_PROXY_MAX_SUBS; i++) sizes[i] = 0;
-        MCCLCHECK(proxyState->mcclNet->test(subGroup->requests[step%MCCL_STEPS], &done, sizes));
+        mcclResult_t testResult = proxyState->mcclNet->test(subGroup->requests[step%MCCL_STEPS], &done, sizes);
+        if (testResult != mcclSuccess) {
+          for (int i = 0; i < subGroup->groupSize; i++) {
+            __atomic_store_n(&(subGroup+i)->connection->asyncResult, testResult, __ATOMIC_RELEASE);
+          }
+          return testResult;
+        }
         if (done) {
           int needFlush = 0;
           int totalSize = 0;
@@ -1678,7 +1699,15 @@ static mcclResult_t recvProxyProgress(struct mcclProxyState* proxyState, struct 
         uint64_t step = subGroup->transmitted;
         int done = 1;
         void* request = subGroup->requests[step%MCCL_STEPS];
-        if (request) MCCLCHECK(proxyState->mcclNet->test(request, &done, NULL));
+        if (request) {
+          mcclResult_t testResult = proxyState->mcclNet->test(request, &done, NULL);
+          if (testResult != mcclSuccess) {
+            for (int i = 0; i < subGroup->groupSize; i++) {
+              __atomic_store_n(&(subGroup+i)->connection->asyncResult, testResult, __ATOMIC_RELEASE);
+            }
+            return testResult;
+          }
+        }
         if (done) {
           for (int i=0; i<subGroup->groupSize; i++) {
             struct mcclProxySubArgs* sub = subGroup + i;
@@ -1973,4 +2002,3 @@ struct mcclTransport netTransport = {
   { sendSetup, sendConnect, sendFree, proxySharedInit, sendProxySetup, sendProxyConnect, sendProxyFree, sendProxyProgress, sendProxyRegBuffer, sendProxyDeregBuffer },
   { recvSetup, recvConnect, recvFree, proxySharedInit, recvProxySetup, recvProxyConnect, recvProxyFree, recvProxyProgress, recvProxyRegBuffer, recvProxyDeregBuffer }
 };
-

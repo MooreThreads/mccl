@@ -11,6 +11,7 @@
  *************************************************************************/
 
 #include "core.h"
+#include "mccl_device/host.h"
 #include "mccl_device/impl/ll_a2a__funcs.h"
 
 MCCL_API(int, mcclLLA2ACalcSlots, int maxElts, int maxEltSize);

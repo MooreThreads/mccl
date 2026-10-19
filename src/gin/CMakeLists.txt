@@ -1,5 +1,6 @@
 # Gin sources
 set(GIN_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/gin_capability.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/gin_host.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/gin_host_proxy.cc
 )

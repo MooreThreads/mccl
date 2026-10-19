@@ -89,7 +89,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLLInternal<AllBarrier>, P2p, isNetO
       volatile_store(recvConnHead, (uint64_t*)recvConnHeadPtr);
 
       if(mcclShmem.comm.nNodes > 1)
-        __threadfence_system();
+        mccl::utility::fenceReleaseSystemWithFlush();
     }
   }
 

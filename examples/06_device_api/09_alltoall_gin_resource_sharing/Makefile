@@ -17,9 +17,16 @@ LIBRARIES := -L$(MCCL_HOME)/lib $(LIBRARIES)
 CTA_COUNT ?= 16
 MTMUFLAGS += -DMCCL_DEVICE_CTA_COUNT=$(CTA_COUNT)
 
-SOURCES = main.cu $(COMMON_SRC)/utils.cc
-OBJECTS = $(SOURCES:.cu=.o)
-OBJECTS := $(OBJECTS:.cc=.o)
+SOURCES = main.cu
+ifeq ($(MPI),1)
+OBJ_SUFFIX = .mpi
+else
+OBJ_SUFFIX = .thr
+endif
+
+MAIN_OBJ = main$(OBJ_SUFFIX).o
+UTILS_OBJ = utils$(OBJ_SUFFIX).o
+OBJECTS = $(MAIN_OBJ) $(UTILS_OBJ)
 
 all: $(TARGET)
 
@@ -31,15 +38,18 @@ else
 endif
 	@echo "Built target $@"
 
-%.o: %.cu
-	$(MCC) $(MTLDFLAGS) $(MTMUFLAGS) $(INCLUDES) -c $< -o $@
-
-%.o: %.cc
+# Compile the shared example utilities inside this example directory. A
+# single common/src/utils.o would be rebuilt concurrently by every category
+# when the top-level examples Makefile runs with -j.
+$(UTILS_OBJ): $(COMMON_SRC)/utils.cc
 ifeq ($(MPI),1)
 	$(MPICXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 else
 	$(CXX) $(CXXBINFLAGS) $(INCLUDES) -c $< -o $@
 endif
+
+$(MAIN_OBJ): main.cu
+	$(MCC) $(MTLDFLAGS) $(MTMUFLAGS) $(INCLUDES) -c $< -o $@
 
 test: $(TARGET)
 	@echo "Testing $(TARGET)..."

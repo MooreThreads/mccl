@@ -81,6 +81,8 @@ mcclResult_t mcclTopoGetNetCount(struct mcclTopoSystem* system, int* count);
 mcclResult_t mcclTopoGetNvsCount(struct mcclTopoSystem* system, int* count);
 mcclResult_t mcclTopoGetLocalNet(struct mcclTopoSystem* system, int rank, int channelId, int64_t* id, int* dev);
 mcclResult_t mcclTopoGetLocalNets(struct mcclTopoSystem* system, int rank, int64_t* localNets, int* localNetCount);
+mcclResult_t mcclTopoGetLocalGinDev(struct mcclTopoSystem* system, int rank, int channelId, int* dev);
+mcclResult_t mcclTopoGetLocalGinDevs(struct mcclComm* comm, int* localGinDevs, int* localGinCount);
 mcclResult_t mcclTopoGetLocalGpu(struct mcclTopoSystem* system, int64_t netId, int* gpuIndex);
 mcclResult_t getLocalNetCountByBw(struct mcclTopoSystem* system, int gpu, int *count);
 

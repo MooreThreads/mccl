@@ -20,7 +20,8 @@
 #include <algorithm> // For std::min/std::max
 #include "mccl.h"
 
-#ifdef PROFAPI
+// Profiling aliases name host functions and must not enter the MUSA device pass.
+#if defined(PROFAPI) && !defined(__MUSA_ARCH__)
 #define MCCL_API(ret, func, args...)        \
     extern "C"                              \
     __attribute__ ((visibility("default"))) \

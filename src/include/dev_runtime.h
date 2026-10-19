@@ -31,12 +31,15 @@ struct mcclDevrWindow {
   size_t bigOffset; // Offset in big VA space.
   void* trackedMemAddr; // Persistent tracking range base for this window.
   size_t trackedMemSize; // Persistent tracking range size for this window.
+  bool trackedPersist; // True only if the persist tracking entry was created.
   int winFlags;
   void* localRegHandle;
   struct mcclWindow_vidmem* vidmem;
   struct mcclDevrWindow* next;
   size_t ginOffset;
   void* ginHostWins[MCCL_GIN_MAX_CONTEXTS];
+  uint32_t devCommGinSignalBase, devCommGinCounterBase;
+  int devCommGinSignalCount, devCommGinCounterCount;
 };
 struct mcclDevrWindowSorted;
 struct mcclDevrTeam;
@@ -65,6 +68,9 @@ struct mcclDevrState {
   int nLsaTeams;
 
   size_t granularity; // muMemGetAllocationGranularity
+  // Whether muMemGetAddressRange returned a correct base/size for a mapped VMM
+  // allocation during the one-time runtime capability probe.
+  bool addressRangeSupported;
   bool ginEnabled;
   struct mcclDevrMemory* memHead;
   struct mcclDevrWindowSorted* winSorted;
@@ -96,7 +102,8 @@ mcclResult_t mcclDevrWindowRegisterInGroup(
 );
 
 mcclResult_t mcclDevrCommCreateInternal(
-  struct mcclComm* comm, struct mcclDevCommRequirements const* reqs, struct mcclDevComm* outDevComm
+  struct mcclComm* comm, struct mcclDevCommRequirements const* reqs,
+  struct mcclDevComm* outDevComm
 );
 mcclResult_t mcclDevrEnableGin(struct mcclComm* comm);
 void freeDevCommRequirements(

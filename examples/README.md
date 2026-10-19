@@ -18,13 +18,13 @@ to effectively use MCCL in their applications. The examples progress from basic
 concepts to advanced usage patterns, with each example featuring a detailed
 README file. The APIs and features covered here are far from the complete set of
 what MCCL provides. The [MCCL
-Documentation](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/index.html)
+Documentation](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/)
 includes a detailed description of MCCL features and APIs.
 
 These examples showcase individual features but are not intended to maximize the
 performance for an individual communication pattern. For a performance
 implementation please refer to the
-[mccl-tests](https://github.com/MooreThreads/mccl-tests/) GitHub repository.
+[`tools/mccl-test`](../tools/mccl-test) directory in this repository.
 
 ## Basic Examples
 We start with the most basic MCCL operations. All examples in this section are
@@ -140,7 +140,7 @@ build these examples:
 - `MUSA_VISIBLE_DEVICES`: Comma delimited list of GPUs visible to the
   application.
 - All other MCCL [environment
-  variables](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/env.html)
+  variables](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/env)
   apply.
 
 ## Supported OS
@@ -150,5 +150,5 @@ Linux
 Each example includes a /Common Issues and Solutions/ section for the individual
 tests. For general runtime issues use the debug output enabled by setting
 `MCCL_DEBUG=INFO` for detailed logging. The
-[Troubleshooting](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/user-guide/docs/troubleshooting.html)
+[Troubleshooting](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/mccl_user_guide_2.4/troubleshooting/)
 section of the MCCL documentation also includes many helpful tips.

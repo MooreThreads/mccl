@@ -20,6 +20,12 @@
 #include "hybrid_ep.cuh"
 #include "include/common.hpp"
 
+#ifndef MCCL_EP_HT_DIRECT_BLOCK_SIZE
+// Single-node direct HT kernels are configurable so block-size tuning can be
+// measured without changing the algorithm or communication protocol.
+#define MCCL_EP_HT_DIRECT_BLOCK_SIZE 256
+#endif
+
 namespace mccl_ep {
 namespace hybridep {
 
@@ -985,7 +991,7 @@ void dispatch_impl(
                 auto kp = build_dispatch_param<TOKEN_DATA_TYPE, LSA_TEAM_SIZE>(params);
 
                 if constexpr (NUM_LSA_TEAMS == 1) {
-                    constexpr int kBlockSize = 256;
+                    constexpr int kBlockSize = MCCL_EP_HT_DIRECT_BLOCK_SIZE;
                     const int grid_size = params.num_tokens_per_rank * params.num_ranks_per_node;
                     ht_dispatch_single_node_direct_kernel<TOKEN_DATA_TYPE, LSA_TEAM_SIZE, FORWARD_DISPATCH>
                         <<<grid_size, kBlockSize, 0, stream>>>(kp);
@@ -1109,10 +1115,21 @@ __global__ void ht_combine_single_node_direct_kernel(
     auto* token_dst = reinterpret_cast<__mt_bfloat162*>(
         param.attn_output_token + static_cast<size_t>(token_idx) * param.hidden_dim);
 
+    // Every hidden element reuses the same source row for a given rank.  The
+    // old loop re-read this routing metadata from global memory for every
+    // element (3.5K elements at hidden=7168).  Cache the small route once per
+    // block; the direct kernel is one block per token, so this is race-free
+    // and also reused by the backward probability combine below.
+    __shared__ int route_idx_cache[32];
+    if (threadIdx.x < param.num_of_ranks_per_node) {
+        route_idx_cache[threadIdx.x] = param.sparse_to_dense_map[s2d_base + threadIdx.x];
+    }
+    __syncthreads();
+
     for (int elem = threadIdx.x; elem < hidden_bf16x2; elem += blockDim.x) {
         float2 acc = make_float2(0.0f, 0.0f);
         for (int rank = 0; rank < param.num_of_ranks_per_node; ++rank) {
-            const int src_idx = param.sparse_to_dense_map[s2d_base + rank];
+            const int src_idx = route_idx_cache[rank];
             if (src_idx < 0) {
                 continue;
             }
@@ -1135,7 +1152,7 @@ __global__ void ht_combine_single_node_direct_kernel(
             for (int elem = threadIdx.x; elem < prob_elems; elem += blockDim.x) {
                 float acc = 0.0f;
                 for (int rank = 0; rank < param.num_of_ranks_per_node; ++rank) {
-                    const int src_idx = param.sparse_to_dense_map[s2d_base + rank];
+                    const int src_idx = route_idx_cache[rank];
                     if (src_idx < 0 || param.expert_input_prob[rank] == nullptr) {
                         continue;
                     }
@@ -1390,7 +1407,7 @@ void combine_impl(
                 auto kp = build_combine_param<LSA_TEAM_SIZE>(params);
 
                 if constexpr (NUM_LSA_TEAMS == 1) {
-                    constexpr int kBlockSize = 256;
+                    constexpr int kBlockSize = MCCL_EP_HT_DIRECT_BLOCK_SIZE;
                     ht_combine_single_node_direct_kernel<LSA_TEAM_SIZE, BACKWARD_COMBINE>
                         <<<params.num_tokens_per_rank, kBlockSize, 0, stream>>>(kp);
                     MUSA_CHECK(musaGetLastError());

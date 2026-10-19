@@ -76,7 +76,10 @@ mcclResult_t mcclShmOpen(char* shmPath, size_t shmPathSize, size_t shmSize, void
           INFO(MCCL_ALL, "mkstemp: Failed to create %s, error: %s (%d) - retrying", shmPath, strerror(errno), errno);
           goto retry_mkstemp;
         }
-        WARN("Error: failed to create shared memory file %s, error %s (%d)", shmPath, strerror(errno), errno);
+        int createErrno = errno;
+        MCCL_ERROR_EVENT(MCCL_DOMAIN_FILESYSTEM,
+                         "shared memory file create failed domain=filesystem path=%s create=%d refcount=%d errno=%d error=%s",
+                         shmPath, create, refcount, createErrno, strerror(createErrno));
         ret = mcclSystemError;
         goto fail;
       }
@@ -90,7 +93,10 @@ mcclResult_t mcclShmOpen(char* shmPath, size_t shmPathSize, size_t shmSize, void
         INFO(MCCL_ALL, "fallocate: Failed to extend %s to %ld bytes, error: %s (%d) - retrying", shmPath, realShmSize, strerror(errno), errno);
         goto retry_fallocate;
       }
-      WARN("Error: failed to extend %s to %ld bytes, error: %s (%d)", shmPath, realShmSize, strerror(errno), errno);
+      int resizeErrno = errno;
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_FILESYSTEM,
+                       "shared memory resize failed domain=filesystem path=%s fd=%d size=%zu create=%d errno=%d error=%s",
+                       shmPath, fd, realShmSize, create, resizeErrno, strerror(resizeErrno));
       ret = mcclSystemError;
       goto fail;
     }
@@ -101,7 +107,10 @@ mcclResult_t mcclShmOpen(char* shmPath, size_t shmPathSize, size_t shmSize, void
 
   hptr = (char*)mmap(NULL, realShmSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (hptr == MAP_FAILED) {
-    WARN("Error: Could not map %s size %zu, error: %s (%d)", shmPath, realShmSize, strerror(errno), errno);
+    int mapErrno = errno;
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_MEMORY,
+                     "shared memory map failed domain=memory path=%s fd=%d size=%zu create=%d errno=%d error=%s",
+                     shmPath, fd, realShmSize, create, mapErrno, strerror(mapErrno));
     ret = mcclSystemError;
     hptr = NULL;
     goto fail;

@@ -192,13 +192,65 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_submit_multi_qps(
 
 template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
               DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
-          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO>
+          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO,
+          enum doca_gpu_dev_verbs_submission_mode submission_mode =
+              DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_AUTO>
+__device__ static __forceinline__ void doca_gpu_dev_verbs_submit_main_and_companion(
+    struct doca_gpu_dev_verbs_qp *qp, uint64_t main_from, uint64_t main_to,
+    struct doca_gpu_dev_verbs_qp *companion_qp, uint64_t companion_from,
+    uint64_t companion_to) {
+    constexpr unsigned int num_qps = 2;
+    if constexpr (submission_mode == DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_RING_ONLY) {
+        doca_gpu_dev_verbs_mark_wqes_ready_and_submit<
+            resource_sharing_mode, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler,
+            DOCA_GPUNETIO_VERBS_QP_SQ, DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_RING_ONLY>(
+            qp, main_from, main_to);
+        doca_gpu_dev_verbs_mark_wqes_ready_and_submit<
+            resource_sharing_mode, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler,
+            DOCA_GPUNETIO_VERBS_QP_SQ, DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_RING_ONLY>(
+            companion_qp, companion_from, companion_to);
+    } else if constexpr (submission_mode == DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_AUTO) {
+        if (doca_gpu_dev_verbs_is_ring_only(qp)) {
+            doca_gpu_dev_verbs_mark_wqes_ready_and_submit<
+                resource_sharing_mode, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler,
+                DOCA_GPUNETIO_VERBS_QP_SQ, DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_RING_ONLY>(
+                qp, main_from, main_to);
+            doca_gpu_dev_verbs_mark_wqes_ready_and_submit<
+                resource_sharing_mode, DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler,
+                DOCA_GPUNETIO_VERBS_QP_SQ, DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_RING_ONLY>(
+                companion_qp, companion_from, companion_to);
+            return;
+        }
+        doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(qp, main_from, main_to);
+        doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(
+            companion_qp, companion_from, companion_to);
+        doca_gpu_dev_verbs_qp *qps[num_qps] = {qp, companion_qp};
+        uint64_t prod_indices[num_qps] = {main_to + 1, companion_to + 1};
+        doca_gpu_dev_verbs_submit_multi_qps<num_qps, resource_sharing_mode,
+                                            DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler>(
+            qps, prod_indices);
+    } else {
+        doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(qp, main_from, main_to);
+        doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(
+            companion_qp, companion_from, companion_to);
+        doca_gpu_dev_verbs_qp *qps[num_qps] = {qp, companion_qp};
+        uint64_t prod_indices[num_qps] = {main_to + 1, companion_to + 1};
+        doca_gpu_dev_verbs_submit_multi_qps<num_qps, resource_sharing_mode,
+                                            DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler>(
+            qps, prod_indices);
+    }
+}
+
+template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
+              DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO,
+          enum doca_gpu_dev_verbs_submission_mode submission_mode =
+              DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_AUTO>
 __device__ static __forceinline__ void doca_gpu_dev_verbs_put_counter(
     struct doca_gpu_dev_verbs_qp *qp, struct doca_gpu_dev_verbs_addr raddr,
     struct doca_gpu_dev_verbs_addr laddr, size_t size, struct doca_gpu_dev_verbs_qp *companion_qp,
     struct doca_gpu_dev_verbs_addr counter_raddr, struct doca_gpu_dev_verbs_addr counter_laddr,
     uint64_t counter_val) {
-    constexpr unsigned int num_qps = 2;
     struct doca_gpu_dev_verbs_wqe *wqe_ptr;
     uint64_t base_wqe_idx;
     uint64_t wqe_idx;
@@ -234,8 +286,6 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_put_counter(
         remaining_size -= size_;
     }
 
-    doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(qp, base_wqe_idx, wqe_idx);
-
     uint64_t companion_base_wqe_idx =
         doca_gpu_dev_verbs_reserve_wq_slots<resource_sharing_mode>(companion_qp, 2);
     uint64_t companion_wqe_idx = companion_base_wqe_idx;
@@ -251,25 +301,21 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_put_counter(
         companion_qp, wqe_ptr, companion_wqe_idx, DOCA_GPUNETIO_IB_MLX5_OPCODE_ATOMIC_FA,
         DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, counter_raddr.addr, counter_raddr.key,
         counter_laddr.addr, counter_laddr.key, sizeof(uint64_t), counter_val, 0);
-    doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(companion_qp, companion_base_wqe_idx,
-                                                              companion_wqe_idx);
-
-    doca_gpu_dev_verbs_qp *qps[num_qps] = {qp, companion_qp};
-    uint64_t prod_indices[num_qps] = {wqe_idx + 1, companion_wqe_idx + 1};
-    doca_gpu_dev_verbs_submit_multi_qps<num_qps, resource_sharing_mode,
-                                        DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler>(
-        qps, prod_indices);
+    doca_gpu_dev_verbs_submit_main_and_companion<resource_sharing_mode, nic_handler,
+                                                 submission_mode>(
+        qp, base_wqe_idx, wqe_idx, companion_qp, companion_base_wqe_idx, companion_wqe_idx);
 }
 
 template <typename T,
           enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
               DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
-          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO>
+          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO,
+          enum doca_gpu_dev_verbs_submission_mode submission_mode =
+              DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_AUTO>
 __device__ static __forceinline__ void doca_gpu_dev_verbs_p_counter(
     struct doca_gpu_dev_verbs_qp *qp, struct doca_gpu_dev_verbs_addr raddr, T value,
     struct doca_gpu_dev_verbs_qp *companion_qp, struct doca_gpu_dev_verbs_addr counter_raddr,
     struct doca_gpu_dev_verbs_addr counter_laddr, uint64_t counter_val) {
-    constexpr unsigned int num_qps = 2;
     uint64_t wqe_idx;
     struct doca_gpu_dev_verbs_wqe *wqe_ptr;
 
@@ -284,8 +330,6 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_p_counter(
                                                          DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE,
                                                          raddr.addr, raddr.key, sizeof(T));
     doca_gpu_dev_verbs_prepare_inl_rdma_write_wqe_data<T>(qp, wqe_ptr, value);
-    doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(qp, wqe_idx, wqe_idx);
-
     uint64_t companion_base_wqe_idx =
         doca_gpu_dev_verbs_reserve_wq_slots<resource_sharing_mode>(companion_qp, 2);
     uint64_t companion_wqe_idx = companion_base_wqe_idx;
@@ -301,27 +345,23 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_p_counter(
         companion_qp, wqe_ptr, companion_wqe_idx, DOCA_GPUNETIO_IB_MLX5_OPCODE_ATOMIC_FA,
         DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, counter_raddr.addr, counter_raddr.key,
         counter_laddr.addr, counter_laddr.key, sizeof(uint64_t), counter_val, 0);
-    doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(companion_qp, companion_base_wqe_idx,
-                                                              companion_wqe_idx);
-
-    doca_gpu_dev_verbs_qp *qps[num_qps] = {qp, companion_qp};
-    uint64_t prod_indices[num_qps] = {wqe_idx + 1, companion_wqe_idx + 1};
-    doca_gpu_dev_verbs_submit_multi_qps<num_qps, resource_sharing_mode,
-                                        DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler>(
-        qps, prod_indices);
+    doca_gpu_dev_verbs_submit_main_and_companion<resource_sharing_mode, nic_handler,
+                                                 submission_mode>(
+        qp, wqe_idx, wqe_idx, companion_qp, companion_base_wqe_idx, companion_wqe_idx);
 }
 
 template <enum doca_gpu_dev_verbs_signal_op sig_op,
           enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
               DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
-          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO>
+          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO,
+          enum doca_gpu_dev_verbs_submission_mode submission_mode =
+              DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_AUTO>
 __device__ static __forceinline__ void doca_gpu_dev_verbs_put_signal_counter(
     struct doca_gpu_dev_verbs_qp *qp, struct doca_gpu_dev_verbs_addr raddr,
     struct doca_gpu_dev_verbs_addr laddr, size_t size, struct doca_gpu_dev_verbs_addr sig_raddr,
     struct doca_gpu_dev_verbs_addr sig_laddr, uint64_t sig_val,
     struct doca_gpu_dev_verbs_qp *companion_qp, struct doca_gpu_dev_verbs_addr counter_raddr,
     struct doca_gpu_dev_verbs_addr counter_laddr, uint64_t counter_val) {
-    constexpr unsigned int num_qps = 2;
     struct doca_gpu_dev_verbs_wqe *wqe_ptr;
     uint64_t base_wqe_idx;
     uint64_t wqe_idx;
@@ -366,8 +406,6 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_put_signal_counter(
         DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, sig_raddr.addr, sig_raddr.key, sig_laddr.addr,
         sig_laddr.key, sizeof(uint64_t), sig_val, 0);
 
-    doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(qp, base_wqe_idx, wqe_idx);
-
     // Counter
     uint64_t companion_base_wqe_idx =
         doca_gpu_dev_verbs_reserve_wq_slots<resource_sharing_mode>(companion_qp, 2);
@@ -384,26 +422,22 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_put_signal_counter(
         companion_qp, wqe_ptr, companion_wqe_idx, DOCA_GPUNETIO_IB_MLX5_OPCODE_ATOMIC_FA,
         DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, counter_raddr.addr, counter_raddr.key,
         counter_laddr.addr, counter_laddr.key, sizeof(uint64_t), counter_val, 0);
-    doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(companion_qp, companion_base_wqe_idx,
-                                                              companion_wqe_idx);
-
-    doca_gpu_dev_verbs_qp *qps[num_qps] = {qp, companion_qp};
-    uint64_t prod_indices[num_qps] = {wqe_idx + 1, companion_wqe_idx + 1};
-    doca_gpu_dev_verbs_submit_multi_qps<num_qps, resource_sharing_mode,
-                                        DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler>(
-        qps, prod_indices);
+    doca_gpu_dev_verbs_submit_main_and_companion<resource_sharing_mode, nic_handler,
+                                                 submission_mode>(
+        qp, base_wqe_idx, wqe_idx, companion_qp, companion_base_wqe_idx, companion_wqe_idx);
 }
 
 template <enum doca_gpu_dev_verbs_signal_op sig_op,
           enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
               DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
-          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO>
+          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO,
+          enum doca_gpu_dev_verbs_submission_mode submission_mode =
+              DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_AUTO>
 __device__ static __forceinline__ void doca_gpu_dev_verbs_signal_counter(
     struct doca_gpu_dev_verbs_qp *qp, struct doca_gpu_dev_verbs_addr sig_raddr,
     struct doca_gpu_dev_verbs_addr sig_laddr, uint64_t sig_val,
     struct doca_gpu_dev_verbs_qp *companion_qp, struct doca_gpu_dev_verbs_addr counter_raddr,
     struct doca_gpu_dev_verbs_addr counter_laddr, uint64_t counter_val) {
-    constexpr unsigned int num_qps = 2;
     uint64_t wqe_idx;
     struct doca_gpu_dev_verbs_wqe *wqe_ptr;
 
@@ -419,8 +453,6 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_signal_counter(
         DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, sig_raddr.addr, sig_raddr.key, sig_laddr.addr,
         sig_laddr.key, sizeof(uint64_t), sig_val, 0);
 
-    doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(qp, wqe_idx, wqe_idx);
-
     // Counter
     uint64_t companion_base_wqe_idx =
         doca_gpu_dev_verbs_reserve_wq_slots<resource_sharing_mode>(companion_qp, 2);
@@ -437,14 +469,9 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_signal_counter(
         companion_qp, wqe_ptr, companion_wqe_idx, DOCA_GPUNETIO_IB_MLX5_OPCODE_ATOMIC_FA,
         DOCA_GPUNETIO_IB_MLX5_WQE_CTRL_CQ_UPDATE, counter_raddr.addr, counter_raddr.key,
         counter_laddr.addr, counter_laddr.key, sizeof(uint64_t), counter_val, 0);
-    doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode>(companion_qp, companion_base_wqe_idx,
-                                                              companion_wqe_idx);
-
-    doca_gpu_dev_verbs_qp *qps[num_qps] = {qp, companion_qp};
-    uint64_t prod_indices[num_qps] = {wqe_idx + 1, companion_wqe_idx + 1};
-    doca_gpu_dev_verbs_submit_multi_qps<num_qps, resource_sharing_mode,
-                                        DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU, nic_handler>(
-        qps, prod_indices);
+    doca_gpu_dev_verbs_submit_main_and_companion<resource_sharing_mode, nic_handler,
+                                                 submission_mode>(
+        qp, wqe_idx, wqe_idx, companion_qp, companion_base_wqe_idx, companion_wqe_idx);
 }
 
 #endif /* DOCA_GPUNETIO_DEV_VERBS_COUNTER_CUH */

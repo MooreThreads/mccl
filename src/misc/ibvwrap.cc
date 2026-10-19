@@ -310,7 +310,10 @@ mcclResult_t wrap_ibv_modify_qp(struct ibv_qp* qp, struct ibv_qp_attr* attr, int
   } while (IBV_MQP_RETRY_ERRNO_ALL(ret) && attempts < maxCnt);
   if (ret != 0) {
     ibvModifyQpLog(qp, attr->qp_state, attr, attr_mask, qpMsg, sizeof(qpMsg));
-    WARN("Call to ibv_modify_qp failed with %d %s, %s", ret, strerror(ret), qpMsg);
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_IB_VERBS,
+                     "ibv_modify_qp failed qp=%u target_state=%d attr_mask=0x%x ret=%d(%s) attempts=%d/%d details=%s",
+                     qp->qp_num, attr->qp_state, attr_mask, ret, strerror(ret),
+                     attempts, maxCnt, qpMsg);
     return mcclSystemError;
   }
   return mcclSuccess;

@@ -144,6 +144,14 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_mark_wqes_ready(
 
 /* *********** QP DBR/DB *********** */
 
+__device__ static __forceinline__ bool doca_gpu_dev_verbs_is_ring_only(
+    const struct doca_gpu_dev_verbs_qp *qp) {
+    return __ldg((const int *)&qp->nic_handler) ==
+               DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_NO_DBR &&
+           __ldg((const int *)&qp->send_dbr_mode_ext) ==
+               DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_VALID_DBR;
+}
+
 /**
  * @brief Prepare the DBR (Doorbell Record)
  *
@@ -344,7 +352,7 @@ template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
           enum doca_gpu_dev_verbs_sync_scope sync_scope = DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
           enum doca_gpu_dev_verbs_gpu_code_opt code_opt = DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
           enum doca_gpu_dev_verbs_qp_type qp_type = DOCA_GPUNETIO_VERBS_QP_SQ>
-__device__ static __forceinline__ void doca_gpu_dev_verbs_submit_db_no_dbr(
+__device__ static __forceinline__ void doca_gpu_dev_verbs_publish_db_no_dbr(
     struct doca_gpu_dev_verbs_qp *qp, uint64_t prod_index) {
     uint64_t old_prod_index;
     if (__ldg((int *)&qp->send_dbr_mode_ext) ==
@@ -359,6 +367,22 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_submit_db_no_dbr(
         DOCA_GPUNETIO_VERBS_PERF_NO_DBR_SUBMIT(qp->send_dbr_mode_ext);
         doca_gpu_dev_verbs_ring_db<sync_scope, code_opt>(qp, prod_index);
     }
+}
+
+template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
+              DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+          enum doca_gpu_dev_verbs_sync_scope sync_scope = DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
+          enum doca_gpu_dev_verbs_gpu_code_opt code_opt = DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT,
+          enum doca_gpu_dev_verbs_qp_type qp_type = DOCA_GPUNETIO_VERBS_QP_SQ>
+__device__ static __forceinline__ void doca_gpu_dev_verbs_submit_db_no_dbr(
+    struct doca_gpu_dev_verbs_qp *qp, uint64_t prod_index) {
+    const bool ring_only = doca_gpu_dev_verbs_is_ring_only(qp);
+    // Other users of ring-only submission do not provide the ordered ready handoff. Retain
+    // the lock for them; GIN and One-sided WQE submission use the ordered helper below.
+    if (ring_only) doca_gpu_dev_verbs_lock<resource_sharing_mode>(&qp->sq_lock);
+    doca_gpu_dev_verbs_publish_db_no_dbr<resource_sharing_mode, sync_scope, code_opt, qp_type>(
+        qp, prod_index);
+    if (ring_only) doca_gpu_dev_verbs_unlock<resource_sharing_mode>(&qp->sq_lock);
 }
 
 /**
@@ -386,7 +410,6 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_submit_db(
         doca_priv_gpu_dev_verbs_update_dbr<qp_type>(qp, prod_index);
         doca_gpu_dev_verbs_ring_db<sync_scope, code_opt>(qp, prod_index);
     }
-
     doca_gpu_dev_verbs_unlock<resource_sharing_mode>(&qp->sq_lock);
 }
 
@@ -505,6 +528,75 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_submit(struct doca_gpu
             qp, prod_index);
     } else {
         doca_gpu_dev_verbs_submit_proxy<resource_sharing_mode, sync_scope>(qp, prod_index);
+    }
+}
+
+/**
+ * @brief Submit prepared WQEs through the selected publication path.
+ *
+ * The CX-7 ring-only path shares one UAR across CTAs. A higher producer index must not reach
+ * that UAR before a lower index. This path folds the existing sq_ready_index handoff and the
+ * UAR write into one ordered critical section: a ticket advances sq_ready_index only after it has
+ * published sq_wqe_pi and completed its doorbell write. Other doorbell modes retain their existing
+ * ready-then-submit sequence.
+ */
+template <bool ring_only,
+          enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
+              DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+          enum doca_gpu_dev_verbs_sync_scope sync_scope = DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
+          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO,
+          enum doca_gpu_dev_verbs_qp_type qp_type = DOCA_GPUNETIO_VERBS_QP_SQ>
+__device__ static __forceinline__ void doca_gpu_dev_verbs_submit_prepared(
+    struct doca_gpu_dev_verbs_qp *qp, uint64_t from_wqe_idx, uint64_t to_wqe_idx) {
+    static_assert(!ring_only ||
+                      resource_sharing_mode == DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+                  "Ring-only ordered submission requires GPU resource sharing");
+    if constexpr (ring_only) {
+        DOCA_GPUNETIO_VERBS_PERF_READY_PUBLISH(to_wqe_idx - from_wqe_idx + 1);
+        doca_gpu_dev_verbs_fence_release<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
+        musa::atomic_ref<uint64_t, musa::thread_scope_device> ready_index_aref(qp->sq_ready_index);
+        while (ready_index_aref.load(musa::memory_order_relaxed) != from_wqe_idx) continue;
+        doca_gpu_dev_verbs_fence_acquire<DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>();
+
+        doca_gpu_dev_verbs_publish_db_no_dbr<resource_sharing_mode, sync_scope,
+                                             DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT, qp_type>(
+            qp, to_wqe_idx + 1);
+        // The UAR write is MMIO. Make it visible before the next ticket is allowed to ring.
+        __threadfence_system();
+        ready_index_aref.store(to_wqe_idx + 1, musa::memory_order_release);
+    } else {
+        doca_gpu_dev_verbs_mark_wqes_ready<resource_sharing_mode, qp_type>(qp, from_wqe_idx,
+                                                                           to_wqe_idx);
+        doca_gpu_dev_verbs_submit<resource_sharing_mode, sync_scope, nic_handler, qp_type>(
+            qp, to_wqe_idx + 1);
+    }
+}
+
+template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
+              DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+          enum doca_gpu_dev_verbs_sync_scope sync_scope = DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU,
+          enum doca_gpu_dev_verbs_nic_handler nic_handler = DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO,
+          enum doca_gpu_dev_verbs_qp_type qp_type = DOCA_GPUNETIO_VERBS_QP_SQ,
+          enum doca_gpu_dev_verbs_submission_mode submission_mode =
+              DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_AUTO>
+__device__ static __forceinline__ void doca_gpu_dev_verbs_mark_wqes_ready_and_submit(
+    struct doca_gpu_dev_verbs_qp *qp, uint64_t from_wqe_idx, uint64_t to_wqe_idx) {
+    static_assert(submission_mode != DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_RING_ONLY ||
+                      resource_sharing_mode == DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+                  "Ring-only ordered submission requires GPU resource sharing");
+    if constexpr (submission_mode == DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_RING_ONLY) {
+        doca_gpu_dev_verbs_submit_prepared<true, resource_sharing_mode, sync_scope, nic_handler,
+                                           qp_type>(qp, from_wqe_idx, to_wqe_idx);
+    } else if constexpr (submission_mode == DOCA_GPUNETIO_VERBS_SUBMISSION_MODE_DEFAULT) {
+        doca_gpu_dev_verbs_submit_prepared<false, resource_sharing_mode, sync_scope, nic_handler,
+                                           qp_type>(qp, from_wqe_idx, to_wqe_idx);
+    } else if (doca_gpu_dev_verbs_is_ring_only(qp) &&
+               resource_sharing_mode == DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU) {
+        doca_gpu_dev_verbs_submit_prepared<true, resource_sharing_mode, sync_scope, nic_handler,
+                                           qp_type>(qp, from_wqe_idx, to_wqe_idx);
+    } else {
+        doca_gpu_dev_verbs_submit_prepared<false, resource_sharing_mode, sync_scope, nic_handler,
+                                           qp_type>(qp, from_wqe_idx, to_wqe_idx);
     }
 }
 

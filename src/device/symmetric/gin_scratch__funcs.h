@@ -232,7 +232,7 @@ MCCL_DEVICE_INLINE void mcclGinInboxA2ASession<Coop, ginBackendMask>::postSends(
     int nElts = getEltCount(i, peer);
     this->gin.put(this->team, peer,
       /*dst=*/this->getBufSymPtr(monoStep), /*src=*/(mcclSymPtr<char>)srcPtr,
-      /*size=*/nElts*(int)sizeof(decltype(srcPtr)::ElementType),
+      /*size=*/nElts*(int)sizeof(typename decltype(srcPtr)::ElementType),
       mcclGin_SignalInc{this->getR2RSignal(monoStep)},
       getCompletion(i, peer));
   }

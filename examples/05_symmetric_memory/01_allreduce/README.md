@@ -138,10 +138,8 @@ Symmetric memory registration provides several performance advantages:
 - **Better Memory Access Patterns**: Consistent layouts enable better caching
   and memory access optimization
 
-For more information on the performance benefits see the [Enabling Fast
-Inference and Resilient Training with MCCL
-2.27](https://developer.mthreads.com/blog/enabling-fast-inference-and-resilient-training-with-mccl-2-27/)
-blog.
+For more information on MCCL performance, see the [MCCL developer
+guide](https://docs.mthreads.com/musa-sdk/version-5.2.0/libraries/mccl/).
 
 **Important**: Buffers must be allocated using the MUSA Virtual Memory
 Management (VMM) API. MCCL provides the `mcclMemAlloc` convenience function for

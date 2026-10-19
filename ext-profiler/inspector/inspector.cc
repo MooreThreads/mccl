@@ -1332,7 +1332,7 @@ inspectorResult_t inspectorDelComm(struct inspectorCommInfo *commInfo) {
  *   the bus bandwidth calculation according to the communication
  *   pattern of each collective, as described in the MCCL performance
  *   documentation:
- *   https://github.com/MooreThreads/mccl-tests/blob/master/doc/PERFORMANCE.md
+ *   tools/mccl-test/doc/PERFORMANCE.md
  *
  * Thread Safety:
  *

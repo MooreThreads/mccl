@@ -20,15 +20,22 @@ include $(MCCLDIR)/makefiles/common.mk
 include $(MCCLDIR)/makefiles/version.mk
 
 BUILDDIR ?= $(abspath ../../build)
-OBJDIR := $(BUILDDIR)/obj/device
+# Internal per-architecture entry point.  The top-level src/Makefile passes
+# MCCL_DEVICE_ARCH for each requested architecture; this default is only for
+# direct manual debugging of one architecture.
+MCCL_DEVICE_ARCH ?= mp_31
+OBJDIR := $(BUILDDIR)/obj/device/$(MCCL_DEVICE_ARCH)
 
 MANIFEST := $(OBJDIR)/manifest
+HOST_MANIFEST := $(OBJDIR)/host_manifest
 INCFLAGS  = -I. -I.. -I$(BUILDDIR)/include -I$(BUILDDIR)/include/mccl_device/gin/gdaki -I../include -I../include/plugin
-DEVGLUE_BUNDLE := $(OBJDIR)/device_glue.musafb
-MCC_LD := /usr/local/musa/bin/lld
-MCC_BASE_FLAGS = -mtgpu -c -fgpu-rdc -fPIC -pthread -fvisibility=hidden -std=c++17 --cuda-gpu-arch=mp_31
-MCC_DEVICE_FLAGS = $(MCC_BASE_FLAGS) --cuda-device-only
+MCC_LD := $(MUSA_HOME)/bin/lld
+MCC_BASE_FLAGS = -mtgpu -c -fgpu-rdc -fPIC -pthread -fvisibility=hidden -std=c++17
+MCC_DEVICE_FLAGS = $(MCC_BASE_FLAGS) --cuda-gpu-arch=$(MCCL_DEVICE_ARCH) --cuda-device-only
 MCC_HOST_FLAGS = $(MCC_BASE_FLAGS) --cuda-host-only -g
+ifneq ($(SAFETY),0)
+MCC_HOST_FLAGS += -fstack-protector-strong -D_FORTIFY_SOURCE=3
+endif
 
 ifeq ($(DEBUG), 0)
 MCC_HOST_FLAGS  += -O2
@@ -71,8 +78,8 @@ endif
 define COMPILE_SYM
 @$(SAY) "Compiling" $2;\
  mkdir -p $(dir $1);\
- if [[ -n "$3" ]]; then\
- $(MCC)  $(INCFLAGS) $(MCC_DEVICE_FLAGS) $3 -c $2 -o $1;\
+	if [[ -n "$3" ]]; then\
+	 $(MCC)  $(INCFLAGS) $(MCC_DEVICE_FLAGS) -c $2 -o $1;\
  else\
  touch $2.empty.cu; $(MCC)  $(INCFLAGS) $(MCC_DEVICE_FLAGS) -c $2.empty.cu -o $1; rm $2.empty.cu;\
  fi
@@ -92,7 +99,7 @@ define DEPENDS
  echo "$(patsubst %.d,%.o,$1) $1: " $$files > $1
 endef
 
-all: $(MANIFEST)
+all: $(MANIFEST) $(HOST_MANIFEST)
 
 $(OBJDIR)/gensrc: generate.py
 	@mkdir -p $@
@@ -118,18 +125,15 @@ $(OBJDIR)/gensrc/symmetric/rules.mk: $(OBJDIR)/gensrc/symmetric ;
 -include $(OBJDIR)/gensrc/symmetric/rules.mk
 # "gensrc/symmetric/rules.mk" populates $(LIB_OBJS_SYM_GEN)
 
-MCC_BUNDLER = $(MUSA_HOME)/bin/clang-offload-bundler
-MCC_BUNDLER_FLAGS = -type=o -bundle-align=4096 -targets=host-x86_64-unknown-linux,musa-mtgpu-mt-musa--mp_31 -inputs=/dev/null,$(DEVGLUE_OBJ) -outputs=$(DEVGLUE_BUNDLE)
 SRCS_HOST_COMMON = common.cu
 SRCS_HOST_ONERANK = onerank.cu
 LIB_HOST_OBJS = $(patsubst %, $(OBJDIR)/%.host, $(SRCS_HOST_ONERANK))
-INSERT_HOST_OBJS = $(patsubst %, $(OBJDIR)/%.host_insert, $(SRCS_HOST_COMMON))
-FAT_BIN_FLAGS = $(INCFLAGS) -mtgpu -c -fgpu-rdc --cuda-host-only -fPIC -g -pthread -std=c++17 -Xclang -fcuda-include-gpubinary
-COMPILE_INSERT_FATBIN = $(MCC) $(SRCS_HOST_COMMON) $(FAT_BIN_FLAGS) -Xclang $(DEVGLUE_OBJ) -o $(INSERT_HOST_OBJS)
-MCC_LD_FLAGS = -flavor gnu --no-undefined -plugin /usr/local/musa//lib/LLVMgold.so -plugin-opt=mcpu=mp_31 -plugin-opt=O2 -error-limit=0
+MCC_LD_FLAGS = -flavor gnu --no-undefined -plugin $(MUSA_HOME)/lib/LLVMgold.so -plugin-opt=mcpu=$(MCCL_DEVICE_ARCH) -plugin-opt=O2 -error-limit=0
 $(OBJDIR)/%.host: % $(OBJDIR)/%.d
 	$(call COMPILE_HOST,$@,$<)
-SRCS = common.cu
+# onerank.cu contains both the host launcher and the one-rank device kernels.
+# It must be compiled into the device glue as well as the host launcher object.
+SRCS = common.cu onerank.cu
 
 LIB_OBJS = $(patsubst %, $(OBJDIR)/%.o, $(SRCS)) $(LIB_OBJS_GEN) $(LIB_OBJS_SYM_GEN)
 
@@ -153,12 +157,13 @@ $(OBJDIR)/genobj/symmetric/%.d: $(OBJDIR)/gensrc/symmetric/%
 
 $(DEVGLUE_OBJ): $(LIB_OBJS)
 	$(MCC_LD) $(MCC_LD_FLAGS) $^ -o $@
-	$(MCC_BUNDLER) $(MCC_BUNDLER_FLAGS)
-	$(COMPILE_INSERT_FATBIN)
 
-ALL_OBJS = $(INSERT_HOST_OBJS) $(LIB_HOST_OBJS) $(LIB_OBJS_SYM_GEN_HOST) $(LIB_OBJS_DEV_GEN_HOST)
-$(MANIFEST): $(LIB_OBJS) $(DEVGLUE_OBJ) $(LIB_HOST_OBJS) $(LIB_OBJS_SYM_GEN_HOST) $(LIB_OBJS_DEV_GEN_HOST)
-	@echo $(ALL_OBJS) > $@
+ALL_HOST_OBJS = $(LIB_HOST_OBJS) $(LIB_OBJS_SYM_GEN_HOST) $(LIB_OBJS_DEV_GEN_HOST)
+$(HOST_MANIFEST): $(ALL_HOST_OBJS)
+	@echo $(ALL_HOST_OBJS) > $@
+
+$(MANIFEST): $(LIB_OBJS) $(DEVGLUE_OBJ)
+	@echo $(DEVGLUE_OBJ) > $@
 
 -include $(wildcard $(OBJDIR)/*.d)
 -include $(wildcard $(OBJDIR)/genobj/*.d)
@@ -166,4 +171,4 @@ $(MANIFEST): $(LIB_OBJS) $(DEVGLUE_OBJ) $(LIB_HOST_OBJS) $(LIB_OBJS_SYM_GEN_HOST
 
 .PHONY: clean
 clean:
-	rm -rf $(OBJDIR)
+	rm -rf $(BUILDDIR)/obj/device

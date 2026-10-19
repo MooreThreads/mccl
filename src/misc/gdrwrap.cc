@@ -33,7 +33,7 @@ static int (*gdr_internal_copy_from_mapping)(gdr_mh_t handle, void *h_ptr, const
 // Used to make the GDR library calls thread safe
 pthread_mutex_t gdrLock = PTHREAD_MUTEX_INITIALIZER;
 
-#define GDRAPI_LIBNAME "libgdrapi.so.1"
+#define GDRAPI_LIBNAME "libgdrapi.so"
 
 #define LOAD_SYM(handle, symbol, funcptr) do {         \
     cast = (void**)&funcptr;                             \
@@ -137,7 +137,9 @@ mcclResult_t wrap_gdr_pin_buffer(gdr_t g, unsigned long addr, size_t size, uint6
   int ret;
   GDRLOCKCALL(gdr_internal_pin_buffer(g, addr, size, p2p_token, va_space, handle), ret);
   if (ret != 0) {
-    WARN("gdr_pin_buffer(addr %lx, size %zu) failed: %d", addr, size, ret);
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_GDR,
+                     "gdr_pin_buffer failed gdr=%p addr=%lx size=%zu p2p_token=%llu va_space=%u ret=%d",
+                     g, addr, size, (unsigned long long)p2p_token, va_space, ret);
     return mcclSystemError;
   }
   return mcclSuccess;
@@ -165,7 +167,9 @@ mcclResult_t wrap_gdr_get_info(gdr_t g, gdr_mh_t handle, gdr_info_t *info) {
   int ret;
   GDRLOCKCALL(gdr_internal_get_info(g, handle, info), ret);
   if (ret != 0) {
-    WARN("gdr_get_info(handle %lx) failed: %d", handle.h, ret);
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_GDR,
+                     "gdr_get_info failed gdr=%p handle=%lx info=%p ret=%d",
+                     g, handle.h, info, ret);
     return mcclSystemError;
   }
   return mcclSuccess;
@@ -179,7 +183,9 @@ mcclResult_t wrap_gdr_map(gdr_t g, gdr_mh_t handle, void **va, size_t size) {
   int ret;
   GDRLOCKCALL(gdr_internal_map(g, handle, va, size), ret);
   if (ret != 0) {
-    WARN("gdr_map(handle %lx, size %zu) failed: %d", handle.h, size, ret);
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_GDR,
+                     "gdr_map failed gdr=%p handle=%lx va_out=%p size=%zu ret=%d",
+                     g, handle.h, va, size, ret);
     return mcclSystemError;
   }
   return mcclSuccess;
@@ -225,7 +231,9 @@ mcclResult_t wrap_gdr_copy_to_mapping(gdr_mh_t handle, void *map_d_ptr, const vo
   int ret;
   GDRLOCKCALL(gdr_internal_copy_to_mapping(handle, map_d_ptr, h_ptr, size), ret);
   if (ret != 0) {
-    WARN("gdr_copy_to_mapping(handle %lx, map_d_ptr %p, h_ptr %p, size %zu) failed: %d", handle.h, map_d_ptr, h_ptr, size, ret);
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_GDR,
+                     "gdr_copy_to_mapping failed handle=%lx map_d_ptr=%p h_ptr=%p size=%zu ret=%d",
+                     handle.h, map_d_ptr, h_ptr, size, ret);
     return mcclSystemError;
   }
   return mcclSuccess;
@@ -239,7 +247,9 @@ mcclResult_t wrap_gdr_copy_from_mapping(gdr_mh_t handle, void *h_ptr, const void
   int ret;
   GDRLOCKCALL(gdr_internal_copy_from_mapping(handle, h_ptr, map_d_ptr, size), ret);
   if (ret != 0) {
-    WARN("gdr_copy_from_mapping(handle %lx, h_ptr %p, map_d_ptr %p, size %zu) failed: %d", handle.h, h_ptr, map_d_ptr, size, ret);
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_GDR,
+                     "gdr_copy_from_mapping failed handle=%lx h_ptr=%p map_d_ptr=%p size=%zu ret=%d",
+                     handle.h, h_ptr, map_d_ptr, size, ret);
     return mcclSystemError;
   }
   return mcclSuccess;

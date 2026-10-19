@@ -1,0 +1,7 @@
+{
+  "rules_version": "1",
+  "source_ref": "origin/develop",
+  "source_commit": "1101e358c44b7a9a9523e8cd5508ce7b47f88e30",
+  "synced_at": "2026-12-10T14:18:10+08:00",
+  "notes": "MCCL 2.32.3 public tree rebased onto develop 1101e358"
+}

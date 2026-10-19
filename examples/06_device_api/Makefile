@@ -15,7 +15,9 @@
 EXAMPLES = 01_allreduce_lsa 02_alltoall_gin 03_alltoall_hybrid \
            04_runtime_properties 05_reduce_copy_lsa 06_symmetric_fallback \
            07_gin_flushasync_smoke 07_gin_rma_perf 08_gin_collective_perf \
-           09_alltoall_gin_resource_sharing
+           09_alltoall_gin_resource_sharing 10_gin_strong_signal \
+           10_mixed_gin_window 11_vmm_gap_probe 12_mixed_gin_rdma \
+           13_gfd_publish_race 14_devcomm_resource_window_lifecycle
 
 # Default target
 all: $(EXAMPLES)
@@ -59,6 +61,8 @@ help:
 	@echo "  07_gin_rma_perf           - GIN RMA correctness and performance benchmark"
 	@echo "  08_gin_collective_perf    - GIN collective correctness and performance benchmark"
 	@echo "  09_alltoall_gin_resource_sharing - GIN AlltoAll resource-sharing mode example"
+	@echo "  10_mixed_gin_window       - Mixed device/host GIN-only registration contract"
+	@echo "  10_gin_strong_signal      - Progressive Strong-signal visibility stress test"
 	@echo ""
 	@echo "To build/run individual examples:"
 	@echo "  make -C 01_allreduce_lsa"
@@ -71,5 +75,6 @@ help:
 	@echo "  make -C 07_gin_rma_perf"
 	@echo "  make -C 08_gin_collective_perf"
 	@echo "  make -C 09_alltoall_gin_resource_sharing"
+	@echo "  make -C 10_gin_strong_signal"
 
 .PHONY: all clean test help $(EXAMPLES)

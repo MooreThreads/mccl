@@ -32,6 +32,9 @@ struct mcclLsaBarrierSession_internal {
   mcclMultimemHandle mmHandle;
   uint32_t epoch;
 
+  template <bool EnableTimeout>
+  MCCL_DEVICE_INLINE mcclResult_t waitInternal(Coop, musa::memory_order, uint64_t timeoutCycles);
+
   MCCL_DEVICE_INLINE uint32_t* mcInbox(bool multimem) {
     uint32_t* state;
     if (multimem) { // multicast

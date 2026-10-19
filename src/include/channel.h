@@ -36,4 +36,21 @@ inline uint8_t mcclP2pChannelBaseForRound(struct mcclComm* comm, int p2pRound) {
   return reverseBits(base, log2Up(comm->p2pnChannels));
 }
 
+// Dense AllToAll uses four parts per peer on the validated 8-rank mp32 local
+// MTLink shape. Other P2P APIs retain the communicator's full connector width.
+static constexpr int kMcclP2pAlltoallChannelsPerPeer = 4;
+
+inline bool mcclP2pAlltoallShape(struct mcclComm* comm) {
+  return comm->nNodes == 1 && comm->nRanks == 8 && comm->isAllMtlink &&
+      comm->musaArch == 320 && comm->minCompCap == 32 && comm->maxCompCap == 32;
+}
+
+inline int mcclP2pPreconnectChannelsForApi(struct mcclComm* comm, mcclFunc_t api) {
+  int channels = comm->p2pnChannelsPerPeer;
+  if (api == mcclFuncAlltoAll && mcclP2pAlltoallShape(comm)) {
+    channels = std::min(channels, kMcclP2pAlltoallChannelsPerPeer);
+  }
+  return channels;
+}
+
 #endif

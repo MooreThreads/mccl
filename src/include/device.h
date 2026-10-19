@@ -89,8 +89,8 @@ union mcclLLFifoLine {
 };
 
 #define WARP_SIZE 32
-#define MAXCHANNELS 32
-#define MCCL_MAX_LOCAL_RANKS 72
+#define MAXCHANNELS 64
+#define MCCL_MAX_LOCAL_RANKS 144
 #define MCCL_MAX_NTHREADS 640
 #define MCCL_MAX_WARPS (MCCL_MAX_NTHREADS / WARP_SIZE)
 #define MCCL_MIN_NTHREADS (4*WARP_SIZE)
@@ -238,6 +238,14 @@ struct mcclChannelPeer {
 
 struct mcclKernelComm;
 
+// Preserve at least two independently progressing chunks in the physical FIFO.
+static constexpr int mcclP2pCoalescedSteps = 4;
+static_assert(MCCL_STEPS % mcclP2pCoalescedSteps == 0 &&
+              MCCL_STEPS / mcclP2pCoalescedSteps >= 2, "Invalid P2P coalescing geometry");
+static constexpr uint8_t mcclP2pSendCoalesced = 0x40;
+static constexpr uint8_t mcclP2pRecvCoalesced = 0x80;
+static_assert(MAXCHANNELS <= mcclP2pSendCoalesced, "P2P channel tags overlap channel IDs");
+
 struct alignas(16) mcclDevWorkP2p {
   void *sendAddr, *recvAddr;
   size_t sendBytes, recvBytes;
@@ -245,7 +253,9 @@ struct alignas(16) mcclDevWorkP2p {
   // From the part index, nP2pChannels, and channelBase the device code can
   // calculate which part of the transfer a channel is responsible for.
   uint8_t nP2pChannels; // Always equal to comm->p2pnChannels
-  uint8_t channelBase; // Channel owning first part.
+  // Channel owning first part; the two upper bits tag coalesced directions.
+  // Channel mapping below masks them out with nP2pChannels-1.
+  uint8_t channelBase;
   // Zero channels indicates no work in that direction.
   uint8_t nSendChannels, nRecvChannels;
   // Chunk size stored in 8 bits via u32fp8Encode/Decode.
@@ -255,7 +265,17 @@ struct alignas(16) mcclDevWorkP2p {
   uint8_t sendNetReg:1, recvNetReg:1;
   uint8_t sendIpcReg:1, recvIpcReg:1;
   uint8_t profilerEnabled:1;
+  // Send-warp share for the unregistered single-peer SIMPLE AllToAll path.
+  // Zero keeps the generic 50/50 send/recv split.
+  uint8_t p2pSendPercent;
+  __host__ __device__ bool sendCoalesced() const {
+    return channelBase & mcclP2pSendCoalesced;
+  }
+  __host__ __device__ bool recvCoalesced() const {
+    return channelBase & mcclP2pRecvCoalesced;
+  }
 };
+static_assert(sizeof(mcclDevWorkP2p) == 48, "Preserve P2P work layout for MP31 and MP32");
 
 // Compute the subset of the data transfer corresponding to the given part index.
 inline __host__ __device__ void mcclP2pPartBounds(int nParts, int part, size_t bytes, size_t* partBeg, size_t* partEnd) {
@@ -512,7 +532,7 @@ __host__ __device__ constexpr int mcclCalcUnroll(int bytePerPack, int insns, int
 __host__ __device__ constexpr int mcclCollUnroll(int musaArch = MCCL_MUSA_ARCH) {
   // Our collective unroll should move to the same bytes&insns model as MTLS.
   // return musaArch >= 800 ? (musaArch / 100 == 12 ? 6 : 8) : 4;
-  return 2;
+  return musaArch >= 320 ? 4 : 2;
 }
 
 __host__ __device__ constexpr int mcclMtlsUnrollBytes(int musaArch = MCCL_MUSA_ARCH) { return 4*16; }
@@ -540,6 +560,10 @@ __host__ __device__ constexpr int mcclShmemDynamicSize(int musaArch = MCCL_MUSA_
 }
 
 // Host-side table of kernel function pointers.
+// Deeper-unroll copy kernel for mp32 unregistered P2P; the generic P2P kernel
+// remains in use for registered, LL, and Scatter plans.
+extern void* const mcclDevKernelP2pCopy8;
+extern void* const mcclDevKernelP2pGather6;
 extern int const mcclDevKernelCount;
 extern void* mcclDevKernelList[/*mcclDevKernelCount*/];
 extern int mcclDevKernelRequirements[/*mcclDevKernelCount*/];

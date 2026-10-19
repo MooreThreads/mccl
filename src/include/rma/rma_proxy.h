@@ -16,6 +16,7 @@
 #include "mccl.h"
 #include "mccl_common.h"
 #include "plugin/mccl_net.h"
+#include "plugin/mccl_rma.h"
 #include "gin/gin_host.h"
 #include "alloc.h"
 #include <pthread.h>
@@ -80,15 +81,18 @@ struct mcclRmaProxyDesc {
 
 struct mcclRmaProxyCtx {
   struct mcclComm* comm;
-  void* ginCollComm;
-  void* ginCtx;
+  mcclRma_t* rmaBackend;
   int ginCommIdx;
+  void* rmaCollComm;
+  void* rmaCtx;
+  int collCommIdx;
   mcclNetDeviceHandle_t* devHandle;
-  mcclNetProperties_t props;
+  mcclNetProperties_v12_t props;
   size_t queueSize;
   struct mcclRmaProxyDesc** circularBuffers;
   uint32_t* pis;
   uint32_t* cis;
+  uint32_t* inflightRequests;
   struct mcclIntruQueue<struct mcclRmaProxyDesc, &mcclRmaProxyDesc::next>* inProgressQueues;
   uint64_t* opSeqs;
   uint64_t* readySeqs;
@@ -98,33 +102,27 @@ struct mcclRmaProxyCtx {
   uint64_t* doneSeqsDev;
   void* doneSeqsGdrHandle;
   void* signalsMhandle;
-  void* signalHostWins[MCCL_GIN_MAX_CONTEXTS];
-  mcclGinWindow_t signalsGinHandle;
   uint64_t* signalsDev;
   uint64_t* signalsHost;
   struct mcclIntruQueue<struct mcclRmaProxyDesc, &mcclRmaProxyDesc::next>* persistentQueues;
   void* cpuAccessSignalsGdrHandle;
   void* cpuAccessSignalsMhandle;
-  void* cpuAccessSignalHostWins[MCCL_GIN_MAX_CONTEXTS];
-  mcclGinWindow_t cpuAccessSignalsGinHandle;
   uint64_t* cpuAccessSignals;
   uint64_t* cpuAccessSignalsDev;
   uint64_t* cpuAccessSignalsHost;
   void* flushBufMhandle;
-  void* flushBufHostWins[MCCL_GIN_MAX_CONTEXTS];
-  mcclGinWindow_t flushBufGinHandle;
   uint64_t* flushBufDev;
 };
 
 struct mcclRmaProxyState {
   bool initialized;
   struct mcclComm* comm;
-  mcclGin_t* mcclGin;
-  void* ginInstance;
+  mcclRma_t* mcclRma;
+  void* rmaInstance;
   bool connected;
   int ginCommCount;
-  void* ginComms[MCCL_GIN_MAX_CONTEXTS];
-  mcclNetProperties_t props[MCCL_GIN_MAX_CONTEXTS];
+  void* ginComms[MCCL_GIN_MAX_CONNECTIONS];
+  mcclNetProperties_v12_t props[MCCL_GIN_MAX_CONNECTIONS];
   int rmaProxyCtxCount;
   void** rmaProxyCtxs;
   int needsProxyProgress;
@@ -135,15 +133,26 @@ struct mcclRmaProxyState {
   mcclResult_t asyncResult;
 };
 
+bool mcclRmaPluginRequested();
+mcclResult_t mcclRmaPluginLoad(struct mcclRmaProxyState* state, uint64_t commId);
+mcclResult_t mcclRmaPluginUnload(struct mcclRmaProxyState* state);
+
 mcclResult_t mcclRmaProxyPutLaunch(struct mcclComm* comm, struct mcclKernelPlan* plan, musaStream_t stream);
 mcclResult_t mcclRmaProxyWaitLaunch(struct mcclComm* comm, struct mcclKernelPlan* plan, musaStream_t stream);
 mcclResult_t mcclRmaProxyReclaimPlan(struct mcclComm* comm, struct mcclKernelPlan* plan);
 mcclResult_t mcclRmaProxyConnectOnce(struct mcclComm* comm);
+mcclResult_t mcclRmaProxyCreateContexts(struct mcclComm* comm);
+mcclResult_t mcclRmaProxyDestroyContexts(struct mcclComm* comm);
 mcclResult_t mcclRmaProxyFinalize(struct mcclComm* comm);
 mcclResult_t mcclRmaProxyRegister(struct mcclComm* comm, void* address, size_t size,
-                                  void* rmaHostWins[MCCL_GIN_MAX_CONTEXTS]);
-mcclResult_t mcclRmaProxyDeregister(struct mcclComm* comm, void* rmaHostWins[MCCL_GIN_MAX_CONTEXTS]);
-mcclResult_t mcclRmaProxyProgress(mcclGin_t* mcclGin, void* rmaProxyCtx);
+                                  void* rmaHostWins[MCCL_GIN_MAX_CONNECTIONS]);
+mcclResult_t mcclRmaProxyDeregister(struct mcclComm* comm,
+                                    void* rmaHostWins[MCCL_GIN_MAX_CONNECTIONS]);
+mcclResult_t mcclRmaProxyCreateRmaContext(struct mcclComm* comm, mcclRma_t* rmaBackend,
+                                          void* collComm, mcclNetProperties_v12_t props,
+                                          int collCommIdx, void** outRmaProxyCtx);
+mcclResult_t mcclRmaProxyDestroyRmaContext(mcclRma_t* rmaBackend, void* rmaProxyCtx);
+mcclResult_t mcclRmaProxyProgressRma(mcclRma_t* rmaBackend, void* rmaProxyCtx);
 bool mcclRmaProxyCircularBufFull(struct mcclRmaProxyCtx* ctx, int peer);
 bool mcclRmaProxyCircularBufEmpty(struct mcclRmaProxyCtx* ctx, int peer);
 mcclResult_t mcclRmaProxyDestroyDescNonPersistent(struct mcclRmaProxyDesc* desc);

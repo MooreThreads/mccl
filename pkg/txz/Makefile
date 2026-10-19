@@ -13,21 +13,36 @@
 include ../../makefiles/common.mk
 include ../../makefiles/version.mk
 BUILDDIR ?= $(abspath ../../build)
+BUILD_ARCHS_FILE := $(BUILDDIR)/obj/device/build_archs
+MCCL_DEVICE_ARCHS ?= $(strip $(shell cat $(BUILD_ARCHS_FILE) 2>/dev/null))
+override MCCL_DEVICE_ARCHS := $(sort $(strip $(MCCL_DEVICE_ARCHS)))
+MCCL_PRIMARY_ARCH := $(firstword $(MCCL_DEVICE_ARCHS))
 TXZPREPDIR  := $(BUILDDIR)/txz
-PKGDIR  := $(BUILDDIR)/pkg/txz/
+PKGROOT := $(BUILDDIR)/pkg/txz
+PKGDIR  := $(PKGROOT)
 
 TXZGEN_IN  := $(wildcard *.in)
 TXZGEN     := $(TXZGEN_IN:.in=)
 TXZTARGETS := $(patsubst %, $(TXZPREPDIR)/%, $(TXZGEN))
 
 PKG_ARCH   := $(shell uname -m)
-MCCL_PACKAGE_ARCH ?= $(MARCH)
+MCCL_PACKAGE_ARCH ?= $(if $(strip $(MCCL_DEVICE_ARCHS)),$(shell printf '%s' '$(MCCL_DEVICE_ARCHS)' | tr ' ' ';'),$(MARCH))
+
+.PHONY: prep build clean FORCE
 
 prep: $(TXZTARGETS)
 	$(MAKE) -C ../.. lic BUILDDIR=$(BUILDDIR)
 
 build: prep
-	$(MAKE) -C ../.. src.build BUILDDIR=$(BUILDDIR)
+	@test -n "$(strip $(MCCL_DEVICE_ARCHS))" || { \
+	  echo "Error: Cannot determine MCCL device architectures."; \
+	  echo "       $(BUILD_ARCHS_FILE) is missing or empty."; \
+	  echo "       Run setup.sh -l first, or pass MCCL_DEVICE_ARCHS explicitly."; \
+	  exit 1; \
+	}
+	$(MAKE) -C ../.. src.build BUILDDIR=$(BUILDDIR) \
+	  MCCL_DEVICE_ARCHS="$(MCCL_DEVICE_ARCHS)" \
+	  MCC_GENCODE="--cuda-gpu-arch=$(MCCL_PRIMARY_ARCH)"
 	@printf "Building tar.xz package\n"
 	(cd $(BUILDDIR); bash txz/create_txz.sh)
 	mkdir -p $(PKGDIR)
@@ -35,7 +50,7 @@ build: prep
 	  mv $(BUILDDIR)/../$${PKG_NAME}.txz $(PKGDIR)
 
 clean:
-	rm -Rf $(TXZPREPDIR) $(PKGDIR)
+	rm -Rf $(TXZPREPDIR) $(PKGROOT)
 
 $(TXZPREPDIR)/% : %.in
 	@printf "Generating %-35s > %s\n" $< $@
@@ -50,3 +65,7 @@ $(TXZPREPDIR)/% : %.in
 	    -e "s/\$${pkg:Arch}/$(PKG_ARCH)/g" \
 	    -e "s/\$${pkg:MusaArchs}/$(MCCL_PACKAGE_ARCH)/g" \
 	    $< > $@
+
+$(TXZTARGETS): FORCE
+
+FORCE:

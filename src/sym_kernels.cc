@@ -237,14 +237,33 @@ static void queryModel(struct mcclComm* comm, mcclSymkKernelId k, size_t nBytes,
   }
 }
 
+static int ginBlockCapacity(int railRanks, int signalCapacity, int counterCapacity) {
+  if (railRanks <= 1 || railRanks > (1 << mcclGinScratchMaxBufs_log2) + 1) return 0;
+  mcclGinOutboxHandle outbox;
+  mcclGinInboxA2AHandle inbox;
+  mcclDevResourceRequirements outboxReq, inboxReq;
+  mcclTeam rail = {};
+  rail.nRanks = railRanks;
+  mcclGinOutboxCreateRequirement(1, 16, &outbox, &outboxReq);
+  mcclGinInboxA2ACreateRequirement(rail, 1, 16, &inbox, &inboxReq);
+  // One rail signal per peer plus a rail barrier, in addition to inbox credits.
+  int signalsPerBlock = inboxReq.ginSignalCount + 2 * railRanks;
+  return std::min(signalCapacity / signalsPerBlock, counterCapacity / outboxReq.ginCounterCount);
+}
+
 mcclResult_t mcclSymkInitOnce(struct mcclComm* comm) {
   struct mcclSymkState* symk = &comm->symkState;
   if (!symk->initialized) {
-    symk->initialized = true;
     symk->ginNativeReady = false;
+    symk->ginBlocks = 0;
     struct mcclDevCommRequirements reqs = MCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     reqs.lsaMultimem = comm->mtlsSupport;
     reqs.lsaBarrierCount = mcclSymkMaxBlocks;
+    // The default applies to caller-owned legacy GIN signals. This internal
+    // LSA-only communicator does not request GIN unless the block below adds
+    // native GIN resources.
+    reqs.ginStrongSignalsRequired = false;
+    reqs.ginVASignalsRequired = false;
 
     struct mcclDevResourceRequirements lla2aReq;
     mcclLLA2ACreateRequirement(
@@ -259,10 +278,13 @@ mcclResult_t mcclSymkInitOnce(struct mcclComm* comm) {
     // LSA kernels and never request GIN resources.
     mcclDevResourceRequirements ginOutboxReq, ginInboxReq;
     int ginBlocks = std::min<int>(mcclSymkMaxBlocks, comm->config.maxCTAs);
-    ginBlocks = std::max(ginBlocks, 1);
-    if (mcclParamSymGinKernelsEnable() != 0 &&
+    ginBlocks = std::min(ginBlocks, ginBlockCapacity(mcclTeamRail(comm).nRanks,
+      mcclGinSignalPoolCapacity(), mcclGinCounterPoolCapacity()));
+    uint32_t requestedMask = kernelMask_user();
+    bool explicitGin = requestedMask != ((1u << mcclSymkKernelId_Count) - 1u) && (requestedMask & kernelMask_GIN);
+    if (ginBlocks > 0 && (mcclParamSymGinKernelsEnable() != 0 || explicitGin) &&
         comm->globalGinSupport != MCCL_GIN_CONNECTION_NONE &&
-        mcclTeamRail(comm).nRanks > 1) {
+        mcclTeamRail(comm).nRanks > 1 && mcclTeamRail(comm).nRanks <= (1 << mcclGinScratchMaxBufs_log2) + 1) {
       mcclGinOutboxCreateRequirement(ginBlocks, /*size_log2=*/16,
                                      &symk->kcomm.ginOutbox, &ginOutboxReq);
       mcclGinInboxA2ACreateRequirement(mcclTeamRail(comm), ginBlocks, /*size_log2=*/16,
@@ -271,12 +293,13 @@ mcclResult_t mcclSymkInitOnce(struct mcclComm* comm) {
       reqs.resourceRequirementsList = &ginOutboxReq;
       ginInboxReq.next = reqs.resourceRequirementsList;
       reqs.resourceRequirementsList = &ginInboxReq;
-      reqs.ginConnectionType = comm->globalGinSupport;
+      reqs.ginConnectionType = MCCL_GIN_CONNECTION_RAIL;
+      reqs.ginStrongSignalsRequired = true;
       reqs.ginSignalCount = ginBlocks * mcclTeamRail(comm).nRanks;
-      reqs.barrierCount = ginBlocks;
       reqs.railGinBarrierCount = ginBlocks;
       symk->kcomm.ginSyncHandle.railSignals = 0;
       symk->ginNativeReady = true;
+      symk->ginBlocks = ginBlocks;
     }
 
     mcclResult_t ret = mcclDevrCommCreateInternal(comm, &reqs, &symk->kcomm.devComm);
@@ -284,15 +307,16 @@ mcclResult_t mcclSymkInitOnce(struct mcclComm* comm) {
       // GIN setup is an optional acceleration. Retry without those resources
       // so LSA correctness and communicator initialization are preserved.
       symk->ginNativeReady = false;
+      symk->ginBlocks = 0;
       reqs.resourceRequirementsList = &lla2aReq;
       reqs.ginConnectionType = MCCL_GIN_CONNECTION_NONE;
+      reqs.ginStrongSignalsRequired = false;
       reqs.ginSignalCount = reqs.ginCounterCount = 0;
-      reqs.barrierCount = 0;
       reqs.railGinBarrierCount = 0;
-      MCCLCHECK(mcclDevrCommCreateInternal(comm, &reqs, &symk->kcomm.devComm));
-    } else {
-      MCCLCHECK(ret);
+      ret = mcclDevrCommCreateInternal(comm, &reqs, &symk->kcomm.devComm);
     }
+    if (ret != mcclSuccess) return ret;
+    symk->initialized = true;
   }
   return mcclSuccess;
 }
@@ -336,6 +360,17 @@ static uint32_t mcclSymkMask(struct mcclComm* comm, mcclFunc_t coll, int/*mcclDe
   uint32_t kmask = kernelMask_coll(coll);
   uint32_t userMask = kernelMask_user();
   kmask &= userMask;
+  // The generated MUSA code intentionally excludes unported multicast/LL
+  // entry points. Never select a non-null host stub whose device body is empty.
+  kmask &= (1u << mcclSymkKernelId_AllReduce_RSxLD_AGxST) |
+           (1u << mcclSymkKernelId_AllGather_ST) |
+           (1u << mcclSymkKernelId_ReduceScatter_LD) |
+           (1u << mcclSymkKernelId_AllGather_RailRing_LsaSTMC) |
+           (1u << mcclSymkKernelId_ReduceScatter_RailA2A_LsaLD);
+  if (comm->minCompCap < 31) kmask = 0;
+  if (coll == mcclFuncReduceScatter && ty != mcclFloat32) kmask &= ~kernelMask_GIN;
+  // The rail AllGather kernel consumes byte counts, not typed element counts.
+  if (coll == mcclFuncAllGather && ty != mcclInt8) kmask &= ~kernelMask_GIN;
 
   bool hasSTMC = comm->mtlsSupport;
   bool hasLDMC = false;
@@ -361,7 +396,9 @@ static uint32_t mcclSymkMask(struct mcclComm* comm, mcclFunc_t coll, int/*mcclDe
     default: break;
     }
   }
-  if (!hasSTMC) kmask &= ~kernelMask_STMC;
+  // The historical AG name is retained for compatibility; its MUSA body uses
+  // P2P stores and does not require hardware multicast.
+  if (!hasSTMC) kmask &= ~(kernelMask_STMC & ~(1u << mcclSymkKernelId_AllGather_RailRing_LsaSTMC));
   if (!hasLDMC) kmask &= ~kernelMask_LDMC;
 
   uint32_t allKernelMask = (1u<<(int)mcclSymkKernelId_Count)-1u;
@@ -379,12 +416,14 @@ static uint32_t mcclSymkMask(struct mcclComm* comm, mcclFunc_t coll, int/*mcclDe
   // Native GIN is the only symmetric path currently valid across nodes. Keep
   // the legacy LSA restriction for multi-node communicators.
   if (comm->nNodes > 1) kmask &= ~kernelMask_LSA;
+  else kmask &= ~kernelMask_GIN;
 
   return kmask;
 }
 
 bool mcclSymkAvailable(struct mcclComm* comm, mcclFunc_t coll, int/*mcclDevRedOp_t*/ red,
                        mcclDataType_t ty, size_t nElts) {
+  if (!comm->symmetricSupport) return false;
   if (!mcclSymkImplemented(coll, red, ty))
     return false;
 
@@ -414,6 +453,8 @@ mcclResult_t mcclSymkPickKernel(
     float kTime;
     int kBlocks;
     queryModel(comm, k, nBytes, &kTime, &kBlocks);
+    if ((1u << k) & kernelMask_GIN)
+      kBlocks = std::min(kBlocks, comm->symkState.ginBlocks);
     if (kTime*(1.0f + smPenalty*kBlocks) < bestTime*(1.0f + smPenalty*bestBlocks)) {
       bestKernel = k;
       bestTime = kTime;

@@ -14,14 +14,32 @@
 #include "checks.h"
 #include "comm.h"
 
-static mcclResult_t mcclRmaProxyPollNonPersistCompletion(mcclGin_t* mcclGin,
+static mcclResult_t mcclRmaProxyIssuePutSignal(
+    struct mcclRmaProxyCtx* ctx, struct mcclRmaPutSignalDesc* op) {
+  if (op->signal.op == 0) {
+    return ctx->rmaBackend->iput(ctx->rmaCtx, 0, op->srcOff, op->srcHandle,
+        op->size, op->dstOff, op->dstHandle, op->targetRank,
+        mcclRmaOptFlagsDefault, &op->request);
+  }
+  return ctx->rmaBackend->iputSignal(ctx->rmaCtx, 0, op->srcOff, op->srcHandle,
+      op->size, op->dstOff, op->dstHandle, op->targetRank,
+      op->signal.offset, op->signal.signalMhandle, op->signal.val,
+      op->signal.op, true, mcclRmaOptFlagsDefault, &op->request);
+}
+
+static mcclResult_t mcclRmaProxyTestRequest(
+    struct mcclRmaProxyCtx* ctx, void* request, int* done) {
+  return ctx->rmaBackend->test(ctx->rmaCollComm, request, done);
+}
+
+static mcclResult_t mcclRmaProxyPollNonPersistCompletion(
     struct mcclRmaProxyCtx* ctx, int peer) {
   while (true) {
     struct mcclRmaProxyDesc* desc = mcclIntruQueueHead(&ctx->inProgressQueues[peer]);
     if (desc == nullptr) break;
 
     int done = 0;
-    MCCLCHECK(mcclGin->test(ctx->ginCollComm, desc->putSignal.request, &done));
+    MCCLCHECK(mcclRmaProxyTestRequest(ctx, desc->putSignal.request, &done));
     if (!done) break;
 
     __atomic_store_n(desc->doneSeq, desc->opSeq, __ATOMIC_RELEASE);
@@ -31,7 +49,7 @@ static mcclResult_t mcclRmaProxyPollNonPersistCompletion(mcclGin_t* mcclGin,
   return mcclSuccess;
 }
 
-static mcclResult_t mcclRmaProxyPollNonPersistDesc(mcclGin_t* mcclGin,
+static mcclResult_t mcclRmaProxyPollNonPersistDesc(
     struct mcclRmaProxyCtx* ctx, int peer) {
   while (true) {
     if (mcclRmaProxyCircularBufEmpty(ctx, peer)) break;
@@ -44,36 +62,25 @@ static mcclResult_t mcclRmaProxyPollNonPersistDesc(mcclGin_t* mcclGin,
 
     __atomic_store_n(&ctx->cis[peer], ci + 1, __ATOMIC_RELEASE);
 
-    if (desc->putSignal.signal.op == 0) {
-      MCCLCHECK(mcclGin->iput(ctx->ginCollComm,
-          desc->putSignal.srcOff, desc->putSignal.srcHandle, desc->putSignal.size,
-          desc->putSignal.dstOff, desc->putSignal.dstHandle,
-          desc->putSignal.targetRank, &desc->putSignal.request));
-    } else {
-      MCCLCHECK(mcclGin->iputSignal(ctx->ginCollComm,
-          desc->putSignal.srcOff, desc->putSignal.srcHandle, desc->putSignal.size,
-          desc->putSignal.dstOff, desc->putSignal.dstHandle,
-          desc->putSignal.targetRank, desc->putSignal.signal.offset,
-          desc->putSignal.signal.signalMhandle, desc->putSignal.signal.val,
-          desc->putSignal.signal.op, &desc->putSignal.request));
-    }
+    MCCLCHECK(mcclRmaProxyIssuePutSignal(ctx, &desc->putSignal));
 
     mcclIntruQueueEnqueue(&ctx->inProgressQueues[peer], desc);
   }
   return mcclSuccess;
 }
 
-static mcclResult_t mcclRmaProxyFlushNicGpuPath(mcclGin_t* mcclGin, struct mcclRmaProxyCtx* ctx) {
+static mcclResult_t mcclRmaProxyFlushNicGpuPath(struct mcclRmaProxyCtx* ctx) {
   void* request = nullptr;
   size_t flushOff = (size_t)ctx->comm->rank * sizeof(uint64_t);
-  MCCLCHECK(mcclGin->iput(ctx->ginCollComm, flushOff, ctx->flushBufMhandle, sizeof(uint64_t),
-                          flushOff, ctx->flushBufMhandle, ctx->comm->rank, &request));
+  MCCLCHECK(ctx->rmaBackend->iput(ctx->rmaCtx, 0, flushOff,
+      ctx->flushBufMhandle, sizeof(uint64_t), flushOff, ctx->flushBufMhandle,
+      ctx->comm->rank, mcclRmaOptFlagsDefault, &request));
   int done = 0;
-  while (!done) MCCLCHECK(mcclGin->test(ctx->ginCollComm, request, &done));
+  while (!done) MCCLCHECK(mcclRmaProxyTestRequest(ctx, request, &done));
   return mcclSuccess;
 }
 
-static mcclResult_t mcclRmaProxyPollPersistDesc(mcclGin_t* mcclGin,
+static mcclResult_t mcclRmaProxyPollPersistDesc(
     struct mcclRmaProxyCtx* ctx, int peer) {
   struct mcclRmaProxyDesc* desc = mcclIntruQueueHead(&ctx->persistentQueues[peer]);
   while (desc != nullptr) {
@@ -88,24 +95,12 @@ static mcclResult_t mcclRmaProxyPollPersistDesc(mcclGin_t* mcclGin,
         if (readyVal == 1) {
           __atomic_store_n(desc->readySeq, (uint64_t)0, __ATOMIC_RELAXED);
 
-          if (desc->putSignal.signal.op == 0) {
-            MCCLCHECK(mcclGin->iput(ctx->ginCollComm,
-                desc->putSignal.srcOff, desc->putSignal.srcHandle, desc->putSignal.size,
-                desc->putSignal.dstOff, desc->putSignal.dstHandle,
-                desc->putSignal.targetRank, &desc->putSignal.request));
-          } else {
-            MCCLCHECK(mcclGin->iputSignal(ctx->ginCollComm,
-                desc->putSignal.srcOff, desc->putSignal.srcHandle, desc->putSignal.size,
-                desc->putSignal.dstOff, desc->putSignal.dstHandle,
-                desc->putSignal.targetRank, desc->putSignal.signal.offset,
-                desc->putSignal.signal.signalMhandle, desc->putSignal.signal.val,
-                desc->putSignal.signal.op, &desc->putSignal.request));
-          }
+          MCCLCHECK(mcclRmaProxyIssuePutSignal(ctx, &desc->putSignal));
           desc->rmaDescState = mcclRmaDescStateInProgress;
         }
       } else if (desc->rmaDescState == mcclRmaDescStateInProgress) {
         int done = 0;
-        MCCLCHECK(mcclGin->test(ctx->ginCollComm, desc->putSignal.request, &done));
+        MCCLCHECK(mcclRmaProxyTestRequest(ctx, desc->putSignal.request, &done));
         if (done) {
           desc->putSignal.request = nullptr;
           __atomic_store_n(desc->doneSeq, (uint64_t)1, __ATOMIC_RELEASE);
@@ -132,7 +127,7 @@ static mcclResult_t mcclRmaProxyPollPersistDesc(mcclGin_t* mcclGin,
 
         if (signalsAllArrived) {
           if (desc->waitSignal.needFlush) {
-            MCCLCHECK(mcclRmaProxyFlushNicGpuPath(mcclGin, ctx));
+            MCCLCHECK(mcclRmaProxyFlushNicGpuPath(ctx));
           }
           for (int i = 0; i < desc->waitSignal.npeers; i++) {
             int peerRank = desc->waitSignal.waitPeers[i];
@@ -148,12 +143,26 @@ static mcclResult_t mcclRmaProxyPollPersistDesc(mcclGin_t* mcclGin,
   return mcclSuccess;
 }
 
-mcclResult_t mcclRmaProxyProgress(mcclGin_t* mcclGin, void* rmaProxyCtx) {
+static mcclResult_t mcclRmaProxyProgressInternal(void* rmaProxyCtx) {
   struct mcclRmaProxyCtx* ctx = (struct mcclRmaProxyCtx*)rmaProxyCtx;
+  if (ctx == nullptr || ctx->rmaBackend == nullptr) {
+    return mcclInvalidArgument;
+  }
+  if (ctx->rmaBackend->rmaProgress != nullptr) {
+    MCCLCHECK(ctx->rmaBackend->rmaProgress(ctx->rmaCtx));
+  }
   for (int i = 0; i < ctx->comm->nRanks; i++) {
-    MCCLCHECK(mcclRmaProxyPollNonPersistCompletion(mcclGin, ctx, i));
-    MCCLCHECK(mcclRmaProxyPollNonPersistDesc(mcclGin, ctx, i));
-    MCCLCHECK(mcclRmaProxyPollPersistDesc(mcclGin, ctx, i));
+    MCCLCHECK(mcclRmaProxyPollNonPersistCompletion(ctx, i));
+    MCCLCHECK(mcclRmaProxyPollNonPersistDesc(ctx, i));
+    MCCLCHECK(mcclRmaProxyPollPersistDesc(ctx, i));
   }
   return mcclSuccess;
+}
+
+mcclResult_t mcclRmaProxyProgressRma(mcclRma_t* rmaBackend, void* rmaProxyCtx) {
+  struct mcclRmaProxyCtx* ctx = (struct mcclRmaProxyCtx*)rmaProxyCtx;
+  if (ctx == nullptr || ctx->rmaBackend != rmaBackend) {
+    return mcclInvalidArgument;
+  }
+  return mcclRmaProxyProgressInternal(ctx);
 }

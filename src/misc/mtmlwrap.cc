@@ -54,6 +54,55 @@ namespace {
   MCCL_MTML_FN(mtmlSystemGetConfComputeState, mtmlReturn_t, (mtmlConfComputeSystemState_t *state));
   MCCL_MTML_FN(mtmlSystemGetConfComputeSettings, mtmlReturn_t, (mtmlSystemConfComputeSettings_t *setting));
 
+#if !MCCL_MTML_DIRECT
+  void* mtmlLibHandle = nullptr;
+
+  // MTML Next reserves the version field and has its own return-code enum.
+  struct MtmlxGpuFabricInfo {
+    unsigned int version;
+    unsigned char clusterUuid[MTML_GPU_FABRIC_UUID_LEN];
+    int status;
+    unsigned int cliqueId;
+    unsigned char state;
+    unsigned int healthMask;
+  };
+  static_assert(sizeof(MtmlxGpuFabricInfo) == 36, "Unexpected MTML Next FabricInfo ABI");
+
+  // Called with the MTML lock held. Keep the Next API reference for process
+  // lifetime, like the legacy MTML reference.
+  mcclResult_t getMtmlxFabricInfo(const char* pciBusId, mtmlGpuFabricInfoV_t* info) {
+    using Init = int (*)();
+    using GetHandle = int (*)(const char*, MtmlDevice**);
+    using GetFabricInfo = int (*)(MtmlDevice*, MtmlxGpuFabricInfo*);
+    if (mtmlLibHandle == nullptr || pciBusId == nullptr) return mcclInternalError;
+    static const auto init = reinterpret_cast<Init>(dlsym(mtmlLibHandle, "mtmlxInit_v2"));
+    static const auto getHandle = reinterpret_cast<GetHandle>(dlsym(mtmlLibHandle, "mtmlxDeviceGetHandleByPciBusId_v2"));
+    static const auto getFabricInfo = reinterpret_cast<GetFabricInfo>(dlsym(mtmlLibHandle, "mtmlxDeviceGetGpuFabricInfoV"));
+    if (init == nullptr || getHandle == nullptr || getFabricInfo == nullptr) return mcclInternalError;
+
+    static bool nextInitialized = false;
+    if (!nextInitialized) {
+      if (init() != 0) return mcclSystemError;
+      nextInitialized = true;
+    }
+    MtmlDevice* nextDevice = nullptr;
+    if (getHandle(pciBusId, &nextDevice) != 0) return mcclSystemError;
+    MtmlxGpuFabricInfo fabric = {};
+    if (getFabricInfo(nextDevice, &fabric) != 0) return mcclSystemError;
+    if (fabric.state == MTML_GPU_FABRIC_STATE_COMPLETED && fabric.status != 0) return mcclSystemError;
+
+    *info = {};
+    info->version = mtmlGpuFabricInfo_v2;
+    info->state = fabric.state;
+    if (fabric.state == MTML_GPU_FABRIC_STATE_COMPLETED) {
+      memcpy(info->clusterUuid, fabric.clusterUuid, sizeof(info->clusterUuid));
+      info->cliqueId = fabric.cliqueId;
+      info->healthMask = fabric.healthMask;
+    }
+    return mcclSuccess;
+  }
+#endif
+
   std::mutex lock; // MTML has had some thread safety bugs
   bool initialized = false;
   thread_local bool threadInitialized = false;
@@ -80,10 +129,14 @@ mcclResult_t mcclMtmlEnsureInitialized(MtmlLibrary** mtmlLib) {
   if (pfn_mtmlInit == nullptr) {
     void *libhandle = dlopen("libmtml.so", RTLD_NOW);
     if (libhandle == nullptr) {
-      WARN("Failed to open libmtml.so");
+      MCCL_ERROR_EVENT(MCCL_DOMAIN_FILESYSTEM,
+                       "MTML library load failed domain=filesystem library=%s",
+                       "libmtml.so");
       initResult = mcclSystemError;
       return initResult;
     }
+
+    mtmlLibHandle = libhandle;
 
     struct Symbol { void **ppfn; char const *name; };
     std::initializer_list<Symbol> symbols = {
@@ -127,7 +180,9 @@ mcclResult_t mcclMtmlEnsureInitialized(MtmlLibrary** mtmlLib) {
   #endif
   mtmlReturn_t res1 = pfn_mtmlInit(mtmlLib);
   if (res1 != MTML_SUCCESS) {
-    WARN("mtmlInit%s() failed: %s", have_v2 ? "_v2" : "", pfn_mtmlErrorString(res1));
+    MCCL_ERROR_EVENT(MCCL_DOMAIN_MTML,
+                     "MTML init failed domain=mtml variant=%s result=%d error=%s",
+                     have_v2 ? "_v2" : "", res1, pfn_mtmlErrorString(res1));
     initResult = mcclSystemError;
     return initResult;
   }
@@ -309,9 +364,12 @@ mcclResult_t mcclMtmlDeviceGetFieldValues(mtmlDevice_t device, int valuesCount, 
 }
 
 // MNMTL support
-mcclResult_t mcclMtmlDeviceGetGpuFabricInfoV(mtmlDevice_t device, mtmlGpuFabricInfoV_t *gpuFabricInfo) {
+mcclResult_t mcclMtmlDeviceGetGpuFabricInfoV(mtmlDevice_t device, mtmlGpuFabricInfoV_t* gpuFabricInfo, const char* pciBusId) {
   MCCLCHECK(mcclMtmlEnsureInitialized(&mtmlLib));
   std::lock_guard<std::mutex> locked(lock);
+#if !MCCL_MTML_DIRECT
+  if (pfn_mtmlDeviceGetGpuFabricInfoV == nullptr) return getMtmlxFabricInfo(pciBusId, gpuFabricInfo);
+#endif
   gpuFabricInfo->version = mtmlGpuFabricInfo_v2;
   MTMLTRY(mtmlDeviceGetGpuFabricInfoV, device, gpuFabricInfo);
   return mcclSuccess;

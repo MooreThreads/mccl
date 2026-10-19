@@ -15,6 +15,7 @@
 #include "debug.h"
 #include "param.h"
 #include "musawrap.h"
+#include "musa_graph_compat.h"
 #include <mutex>
 #include <dlfcn.h>
 
@@ -37,23 +38,38 @@ int mcclIsMuMemSupported() {
   return 0;
 #else
   MUdevice currentDev;
-  int musaDev;
-  int musaDriverVersion;
+  int musaDev = -1;
+  int musaDriverVersion = -1;
   int flag = 0;
+  int hostNumaId = -1;
+  bool hasCreatePfn = false;
+  bool supported = false;
   mcclResult_t ret = mcclSuccess;
   MUSACHECKGOTO(musaDriverGetVersion(&musaDriverVersion), ret, error);
-  if (musaDriverVersion < 12000) return 0;  // Need MUSA_VISIBLE_DEVICES support
+  if (musaDriverVersion < 12000) goto error;  // Need MUSA_VISIBLE_DEVICES support
   MUSACHECKGOTO(musaGetDevice(&musaDev), ret, error);
-  if (MUPFN(muMemCreate) == NULL) return 0;
+  hasCreatePfn = MUPFN(muMemCreate) != NULL;
+  if (!hasCreatePfn) goto error;
   MUCHECKGOTO(muDeviceGet(&currentDev, musaDev), ret, error);
   // Query device to see if MUMEM VMM support is available.
   // Even if muMemCreate function pointer exists, the full VMM path
   // (muMemAddressReserve/muMemMap/muMemSetAccess/muMemRelease) must be
   // working. If the attribute reports 0, fall back to legacy IPC.
   MUCHECKGOTO(muDeviceGetAttribute(&flag, MU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, currentDev), ret, error);
-  if (!flag) return 0;
+  supported = flag != 0;
+  // Host-side NUMA VMM is a separate capability: drivers in the field accept
+  // HOST_NUMA muMemCreate but reject muMemMap, so it must never gate the
+  // device-memory VMM decision.
+  if (muDeviceGetAttribute(&hostNumaId, MU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, currentDev) != MUSA_SUCCESS) {
+    hostNumaId = -1;
+  }
+  ret = supported ? mcclSuccess : mcclSystemError;
 error:
-  return (ret == mcclSuccess);
+  INFO(MCCL_ALLOC,
+       "muMem devmem VMM probe: driverVersion=%d dev=%d createPfn=%d vmmAttr=%d hostNumaId=%d "
+       "supported=%d ret=%d",
+       musaDriverVersion, musaDev, (int)hasCreatePfn, flag, hostNumaId, (int)supported, (int)ret);
+  return supported;
 #endif
 }
 
@@ -244,7 +260,8 @@ DECLARE_MUSA_PFN(muLaunchKernel, 4000);
 DECLARE_MUSA_PFN(muLaunchKernelEx, 11060);
 #endif
 /* proxy.cc */
-DECLARE_MUSA_PFN(muCtxCreate, 11040);
+// Keep the three-argument context-creation ABI for legacy lookups.
+DECLARE_MUSA_PFN(muCtxCreate, 3020);
 DECLARE_MUSA_PFN(muCtxDestroy, 4000);
 DECLARE_MUSA_PFN(muCtxGetCurrent, 4000);
 DECLARE_MUSA_PFN(muCtxSetCurrent, 4000);
@@ -448,7 +465,7 @@ static mcclResult_t musaPfnFuncLoader(void) {
   LOAD_SYM(muDeviceGet, 2000, 0);
   LOAD_SYM(muDeviceGetAttribute, 2000, 0);
   LOAD_SYM(muMemGetAddressRange, 3020, 1);
-  LOAD_SYM(muCtxCreate, 11040, 1);
+  LOAD_SYM(muCtxCreate, 3020, 1);
   LOAD_SYM(muCtxDestroy, 4000, 1);
   LOAD_SYM(muCtxGetCurrent, 4000, 1);
   LOAD_SYM(muCtxSetCurrent, 4000, 1);
@@ -566,4 +583,47 @@ error:
 mcclResult_t mcclMusaLibraryInit() {
   std::call_once(initOnceFlag, initOnceFunc);
   return initResult;
+}
+
+mcclResult_t mcclMusaStreamBatchMemOp(musaStream_t stream, unsigned int count,
+                                    MUstreamBatchMemOpParams* params) {
+  musaStreamCaptureStatus status;
+  MUSACHECK(musaStreamIsCapturing(stream, &status));
+  if (status == musaStreamCaptureStatusInvalidated) return mcclInvalidUsage;
+  // The driver API accepts at most 255 operations per batch.
+  for (unsigned int offset = 0; offset < count; offset += 255) {
+    unsigned int batch = count - offset < 255 ? count - offset : 255;
+    if (status == musaStreamCaptureStatusNone) {
+      MUCHECK(muStreamBatchMemOp(stream, batch, params + offset, 0));
+    } else {
+#if MUSART_VERSION >= 50100
+      // MUSA 5.3 executes muStreamBatchMemOp immediately even during capture.
+      // Explicit graph nodes preserve the stream dependencies and replay semantics.
+      static auto addBatchNode = []() {
+        void* lib = dlopen_libmusa();
+        return lib ? reinterpret_cast<decltype(&muGraphAddBatchMemOpNode)>(
+            dlsym(lib, "muGraphAddBatchMemOpNode")) : nullptr;
+      }();
+      if (!addBatchNode) {
+        WARN("RMA graph capture requires muGraphAddBatchMemOpNode");
+        return mcclInvalidUsage;
+      }
+      musaGraph_t graph;
+      const musaGraphNode_t* deps;
+      size_t nDeps;
+      MUSACHECK(mcclStreamGetCaptureInfo(stream, &status, nullptr, &graph, &deps, &nDeps));
+      MUcontext context;
+      MUCHECK(muCtxGetCurrent(&context));
+      MUSA_BATCH_MEM_OP_NODE_PARAMS nodeParams = {context, batch, params + offset, 0};
+      MUgraphNode node;
+      MUCHECKNOPFN(addBatchNode(&node, (MUgraph)graph, (const MUgraphNode*)deps, nDeps, &nodeParams));
+      musaGraphNode_t runtimeNode = (musaGraphNode_t)node;
+      MUSACHECK(mcclStreamUpdateCaptureDependencies(stream, &runtimeNode, 1, musaStreamSetCaptureDependencies));
+#else
+      WARN("RMA graph capture requires MUSA batch memory graph nodes");
+      return mcclInvalidUsage;
+#endif
+    }
+  }
+  return mcclSuccess;
 }

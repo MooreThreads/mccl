@@ -26,7 +26,8 @@ ctypedef enum mcclResult_t "mcclResult_t":
     mcclInvalidUsage "mcclInvalidUsage" = 5
     mcclRemoteError "mcclRemoteError" = 6
     mcclInProgress "mcclInProgress" = 7
-    mcclNumResults "mcclNumResults" = 8
+    mcclTimeout "mcclTimeout" = 8
+    mcclNumResults "mcclNumResults" = 9
     _MCCLRESULT_T_INTERNAL_LOADING_ERROR "_MCCLRESULT_T_INTERNAL_LOADING_ERROR" = -42
 
 ctypedef enum mcclCommMemStat_t "mcclCommMemStat_t":
@@ -115,12 +116,18 @@ ctypedef struct mcclConfig_t 'mcclConfig_t':
     int collnetEnable
     int CTAPolicy
     int shrinkShare
-    int nvlsCTAs
+    int nvlsCTAs "mtlsCTAs"
     int nChannelsPerNetPeer
-    int nvlinkCentricSched
+    int nvlinkCentricSched "mtlinkCentricSched"
     int graphUsageMode
     int numRmaCtx
     int maxP2pPeers
+    int graphStreamOrdering
+    int launchOrderImplicit
+    int numRmaSig
+    int rmaEagerInit
+    int hostCftMode
+    int mtlsHostMode
 
 ctypedef struct mcclSimInfo_t 'mcclSimInfo_t':
     size_t size
@@ -148,6 +155,13 @@ ctypedef struct mcclCommProperties_t 'mcclCommProperties_t':
     int nLsaTeams
     uint8_t hostRmaSupport
     mcclGinType_t railedGinType
+    int ginSupportsStrongSignals
+    int ginSupportsVASignals
+    int ginSupportsCustomStride
+    int ginBackendVersion
+    int ginRankStride
+    int ginFlushesAllPutsOnAnySignal
+    int ginSupportsCFT
 
 ctypedef struct mcclTeam_t 'mcclTeam_t':
     int nRanks
@@ -239,7 +253,12 @@ ctypedef struct mcclDevCommRequirements_t 'mcclDevCommRequirements_t':
     mcclGinConnectionType_t ginConnectionType
     uint8_t ginExclusiveContexts
     int ginQueueDepth
+    int ginTrafficClass
     int worldGinBarrierCount
+    uint8_t ginStrongSignalsRequired
+    uint8_t ginVASignalsRequired
+    int ginCustomStride
+    uint8_t ginCFTRequired
 
 
 

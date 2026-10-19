@@ -18,6 +18,7 @@
 #include "channel.h"
 #include "transport.h"
 #include "device.h"
+#include "auto_tuning.h"
 
 // Pre-compute GPU->NIC, GPU->GPU and NIC->GPU paths
 
@@ -157,6 +158,9 @@ mcclResult_t mcclTopoPrintPaths(struct mcclTopoSystem* system) {
   }
   for (int i=0; i<system->nodes[NET].count; i++) {
     printNodePaths(system, system->nodes[NET].nodes+i);
+  }
+  for (int i=0; i<system->nodes[GIN].count; i++) {
+    printNodePaths(system, system->nodes[GIN].nodes+i);
   }
   return mcclSuccess;
 }
@@ -666,6 +670,12 @@ mcclResult_t mcclTopoComputePaths(struct mcclTopoSystem* system, struct mcclComm
     MCCLCHECK(mcclTopoSetPaths(system->nodes[NET].nodes+n, system));
   }
 
+  // GIN devices have a plugin-owned device namespace and topology. Compute
+  // their paths independently from ordinary NET devices.
+  for (int n=0; n<system->nodes[GIN].count; n++) {
+    MCCLCHECK(mcclTopoSetPaths(system->nodes[GIN].nodes+n, system));
+  }
+
   // Set direct paths to MTSwitches.
   for (int n=0; n<system->nodes[NVS].count; n++) {
     MCCLCHECK(mcclTopoSetPaths(system->nodes[NVS].nodes+n, system));
@@ -843,17 +853,13 @@ static mcclResult_t mcclTopoGetNchannels(struct mcclComm* comm, int g /*local gp
     // Remote rank, use network
     int nNetChannels = comm->config.nChannelsPerNetPeer;
     if (nNetChannels == MCCL_CONFIG_UNDEF_INT) {
-       //start from 2 channels per NIC and reduce with scale
-       nNetChannels = 2;
-
        // check if we need to use more than one NIC, hence more than one channel
-       int netCountByBw = 1, nChannelsMax = nNetChannels;
+       int netCountByBw = 1;
        MCCLCHECK(getLocalNetCountByBw(system, g, &netCountByBw));
        // Avoid overloading channels with 8+ operations as we loose the sync warp, hence a bit of bandwidth.
-       while (nChannelsMax*comm->nRanks > comm->p2pnChannels*4 && nChannelsMax > 1) nChannelsMax /= 2;
-
-       //allow upto channels requires to drive the NICs
-       nNetChannels = std::max(netCountByBw, nChannelsMax);
+       // allow up to channels required to drive the NICs
+       nNetChannels = mcclTuning::netPeerChannels(
+           comm->nRanks, comm->p2pMaxPeers, comm->p2pnChannels, netCountByBw);
     }
     *nChannels = nNetChannels;
   }
@@ -864,18 +870,14 @@ MCCL_PARAM(MinP2pNChannels, "MIN_P2P_NCHANNELS", 1);
 MCCL_PARAM(MaxP2pNChannels, "MAX_P2P_NCHANNELS", MAXCHANNELS);
 extern int64_t mcclParamWorkArgsBytes();
 
-// Single-node P2P and low-bandwidth multi-node P2P need enough channels per
-// peer to let dense alltoall split peer-pair transfers.
-static constexpr int kOneNodeP2pMinChannelsPerPeer = 8;
-static constexpr int kLowBwMultiNodeP2pMinChannelsPerPeer = 8;
-
 mcclResult_t mcclTopoComputeP2pChannels(struct mcclComm* comm) {
   /* here we already honor comm->max/minCTAs for p2pnChannels. */
+  const int baseChannels = comm->autoCollChannelTarget > 0 ? comm->collChannels : comm->nChannels;
   if (comm->sharedRes->owner != comm) {
-    comm->p2pnChannels = std::min(comm->nChannels, (int)mcclParamMaxP2pNChannels());
+    comm->p2pnChannels = std::min(baseChannels, (int)mcclParamMaxP2pNChannels());
     comm->p2pnChannels = std::min(std::max(comm->p2pnChannels, (int)mcclParamMinP2pNChannels()), comm->sharedRes->tpP2pNChannels);
   } else {
-    comm->p2pnChannels = std::min(comm->nChannels, (int)mcclParamMaxP2pNChannels());
+    comm->p2pnChannels = std::min(baseChannels, (int)mcclParamMaxP2pNChannels());
     comm->p2pnChannels = std::max(comm->p2pnChannels, (int)mcclParamMinP2pNChannels());
   }
 
@@ -889,12 +891,9 @@ mcclResult_t mcclTopoComputeP2pChannels(struct mcclComm* comm) {
     }
   }
 
-  int minChannelsPerPeer = 0;
-  if (comm->nNodes == 1) {
-    minChannelsPerPeer = kOneNodeP2pMinChannelsPerPeer;
-  } else if (comm->maxNetBw > 0.0f && comm->maxNetBw < 40.0f) {
-    minChannelsPerPeer = kLowBwMultiNodeP2pMinChannelsPerPeer;
-  }
+  int minChannelsPerPeer = mcclTuning::p2pPoolFloor(
+      {comm->nNodes, comm->nRanks, comm->maxNetBw});
+  if (mcclP2pAlltoallShape(comm)) minChannelsPerPeer = 32;
   if (minChannelsPerPeer > 1) {
     minChannels = std::max(minChannels, std::min(minChannelsPerPeer, comm->p2pnChannels));
     INFO(MCCL_GRAPH, "P2P channels per peer min raised to %d", minChannels);
@@ -910,6 +909,18 @@ mcclResult_t mcclTopoComputeP2pChannels(struct mcclComm* comm) {
 
   // Init channels that weren't used so far
   for (int c=comm->nChannels; c<comm->p2pnChannels; c++) MCCLCHECK(initChannel(comm, c));
+
+  const int effectiveMaxPeers =
+      mcclTuning::resolveMaxP2pPeers(comm->nRanks, comm->p2pMaxPeers);
+  const mcclTuning::Channels p2pBudget = mcclTuning::p2pChannels(
+      {comm->nNodes, comm->nRanks, comm->maxNetBw}, comm->p2pnChannels,
+      comm->p2pnChannelsPerPeer, /*gather=*/false, /*scatter=*/false,
+      /*denseAllToAll=*/false, MCCL_MAX_NTHREADS, /*mp32Local=*/false,
+      effectiveMaxPeers);
+  INFO(MCCL_INIT,
+       "P2P peer budget: maxPeers %d, ranks %d, nodes %d, channels min %d max %d",
+       effectiveMaxPeers, comm->nRanks, comm->nNodes, p2pBudget.minimum,
+       p2pBudget.maximum);
 
   return mcclSuccess;
 }

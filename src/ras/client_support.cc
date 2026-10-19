@@ -1966,7 +1966,7 @@ static void jsonWriteMissingRank(int rank, const char* host, int pid, int musaDe
   rasOutAppend("          \"host\": \"%s\",\n", host);
   rasOutAppend("          \"pid\": %d,\n", pid);
   rasOutAppend("          \"musa_dev\": %d,\n", musaDev);
-  rasOutAppend("          \"mtml_dev\": %d\n", mtmlDev);
+  rasOutAppend("          \"mtml_dev\": %d,\n", mtmlDev);
 
   // Status object.
   rasOutAppend("          \"status\": {\n");

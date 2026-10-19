@@ -28,7 +28,7 @@ MUSA_MAJOR=${musa:Major}
 MUSA_MINOR=${musa:Minor}
 PKG_REVISION=${pkg:Revision}
 PKG_ARCH=${pkg:Arch}
-MUSA_ARCHS=${pkg:MusaArchs}
+MUSA_ARCHS="${pkg:MusaArchs}"
 
 MCCLNAME="mccl_${MCCL_MAJOR}.${MCCL_MINOR}.${MCCL_PATCH}${MCCL_SUFFIX}-${PKG_REVISION}+musa${MUSA_MAJOR}.${MUSA_MINOR}_${PKG_ARCH}"
 
@@ -37,9 +37,69 @@ if [ "$1" = "--print-name" ]; then
   exit 0
 fi
 
+normalize_archs() {
+  tr ',; ' '\n\n\n' | sed '/^[[:space:]]*$/d' | sort -u | tr '\n' ';' | sed 's/;$//'
+}
+
+BUILD_ARCHS_FILE="$BUILD_ROOT/obj/device/build_archs"
+if [ ! -f "$BUILD_ARCHS_FILE" ]; then
+  echo "Error: Build architecture record not found: $BUILD_ARCHS_FILE" >&2
+  echo "       Run setup.sh -l before packaging." >&2
+  exit 1
+fi
+
+BUILT_ARCHS="$(normalize_archs < "$BUILD_ARCHS_FILE")"
+PACKAGE_ARCHS="$(printf '%s\n' "$MUSA_ARCHS" | normalize_archs)"
+if [ "$BUILT_ARCHS" != "$PACKAGE_ARCHS" ]; then
+  echo "Error: Package architecture metadata ($PACKAGE_ARCHS) does not match the built library ($BUILT_ARCHS)." >&2
+  echo "       Refusing to create a package with inconsistent architecture metadata." >&2
+  exit 1
+fi
+echo "Build architectures: $BUILT_ARCHS"
+
 BENCHMARK_DIR="$MCCL_ROOT/tools/mccl-test"
 EXAMPLES_DIR="$MCCL_ROOT/examples"
 TEMP_ROOT="$BUILD_ROOT/staging_root"
+
+check_product_arch_record() {
+  local record_file="$1"
+  local product="$2"
+  local rebuild_hint="$3"
+  local product_archs
+
+  if [ ! -f "$record_file" ]; then
+    echo "Error: Architecture record for ${product} not found: $record_file" >&2
+    echo "       Refusing to package binaries without architecture provenance." >&2
+    echo "       Run setup.sh ${rebuild_hint} first." >&2
+    exit 1
+  fi
+
+  product_archs="$(normalize_archs < "$record_file")"
+  if [ "$product_archs" != "$BUILT_ARCHS" ]; then
+    echo "Error: ${product} were built for ${product_archs}, but MCCL was built for ${BUILT_ARCHS}." >&2
+    echo "       Refusing to create a mixed-architecture package." >&2
+    echo "       Run setup.sh -l [-a 31|32|42|43|31,32] for the intended library architecture, then setup.sh ${rebuild_hint}." >&2
+    exit 1
+  fi
+}
+
+if [ -d "$BENCHMARK_DIR/build" ]; then
+  check_product_arch_record "$BUILD_ROOT/obj/device/mccl_test_archs" "the mccl-test binaries" "-b"
+fi
+if [ -d "$BENCHMARK_DIR/build-mpi" ]; then
+  check_product_arch_record "$BUILD_ROOT/obj/device/mccl_test_mpi_archs" "the MPI mccl-test binaries" "-m"
+fi
+if find "$EXAMPLES_DIR" -type f -perm -111 \
+    ! -name "*.o" \
+    ! -name "*.sh" \
+    ! -name "*.cc" \
+    ! -name "*.cu" \
+    ! -name "*.h" \
+    ! -name "Makefile" \
+    ! -path "*/.git/*" \
+    -print -quit | grep -q .; then
+  check_product_arch_record "$BUILD_ROOT/obj/device/examples_archs" "the example binaries" "-e"
+fi
 
 generate_mccl_version() {
   if [ ! -d "$MCCL_ROOT/version-query" ]; then
@@ -111,6 +171,7 @@ if [ -d "$EXAMPLES_DIR" ]; then
     cp -P "$file" "$dest_dir/"
   done < <(find "$EXAMPLES_DIR" -type f -perm -111 \
     ! -name "*.o" \
+    ! -name "*.sh" \
     ! -name "*.cc" \
     ! -name "*.cu" \
     ! -name "*.h" \

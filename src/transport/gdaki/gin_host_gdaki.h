@@ -31,7 +31,7 @@
 #include "gin/gin_host.h"
 
 mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounters,
-                                       int queueDepth, int trafficClass,
+                                       int nContexts, int queueDepth, int trafficClass,
                                        void **outGinCtx, mcclNetDeviceHandle_v11_t **outDevHandle);
 mcclResult_t mcclGinGdakiResetSignalsCounters(void *ginCtx, uint32_t signal0, int nSignals,
                                               uint32_t counter0, int nCounters);
@@ -41,5 +41,6 @@ mcclResult_t mcclGinGdakiRegMrSym(void *collComm, void *data, size_t size, int t
 mcclResult_t mcclGinGdakiDeregMrSym(void *collComm, void *mhandle);
 mcclResult_t mcclGinGdakiProgress(void *ginCtx);
 mcclResult_t mcclGinGdakiQueryLastError(void *ginCtx, bool *hasError);
+mcclResult_t mcclGinGdakiGetSubmissionMode(void *ginCtx, bool *ringOnlySubmission);
 
 #endif

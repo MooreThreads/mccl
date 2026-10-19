@@ -69,7 +69,7 @@ struct mcclShmemData {
 };
 
 extern __shared__ mcclShmemData mcclShmem;
-#if __MUSA_ARCH__ >= 410
+#if __MUSA_ARCH__ > 430
   extern __shared__ ulong2 mcclShmemPerWarp[/*mcclShmemDynamicSize()/sizeof(ulong2)*/];
 #else
   extern __shared__ ulong2 mcclShmemPerWarp[mcclShmemScratchWarpSize()*(MCCL_MAX_NTHREADS/WARP_SIZE)/sizeof(ulong2)];
@@ -364,7 +364,8 @@ struct RunWorkBatch {
       // However, the code ensures that the participation is on a per-warp basis.
       // coverity[device_thread_diverged:FALSE]
 
-      // NOTE: We should use all threads to work, otherwise it will hang at barrier()
+      // NOTE: SW-74604 tracks this limitation.  
+      // We should use all threads to work, otherwise will hang at barrier()
       // if (tid < subtn)
       RunWorkColl<Fn, T, RedOp, Algo, Proto>().run(tid, subtn, work);
     }

@@ -39,6 +39,11 @@ src.%:
 examples: src.build
 	${MAKE} -C examples MCCL_HOME=${ABSBUILDDIR}
 
+device-api-ir: src.build
+	${MAKE} -C bindings/ir BUILDDIR=${ABSBUILDDIR}
+
+.PHONY: device-api-ir
+
 pkg.%:
 	${MAKE} -C pkg $* BUILDDIR=${ABSBUILDDIR}
 
