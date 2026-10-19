@@ -1,0 +1,97 @@
+[project]
+name = "mccl4py"
+dynamic = ["version"]
+requires-python = ">=3.10"
+description = "MCCL4Py: Python bindings for MCCL"
+readme = {file = "DESCRIPTION.rst", content-type = "text/x-rst"}
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "Moore Threads" }
+]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: English",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Education",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Libraries",
+    "Programming Language :: Cython",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+dependencies = [
+    "packaging",
+    "numpy",
+]
+
+[project.optional-dependencies]
+torch = ["torch"]
+
+[dependency-groups]
+test = [
+    "pytest",
+    "pytest-cov",
+    "pytest-mpi",
+    "pytest-run-parallel",
+    "mpi4py",
+    "ml-dtypes",
+]
+
+[project.urls]
+homepage = "https://www.mthreads.com"
+documentation = "https://docs.mthreads.com"
+repository = "https://github.com/MooreThreads/mccl"
+
+[build-system]
+requires = [
+    "setuptools>=77.0.3",
+    "Cython>=3.1"
+]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+include = ["mccl4py*"]
+
+[tool.setuptools.package-data]
+"mccl4py.bindings" = ["cymccl.pxd"]
+
+[tool.setuptools.dynamic]
+version = { attr = "mccl4py._version.__version__" }
+
+[tool.ruff]
+line-length = 100
+
+[tool.pyright]
+include = ["mccl4py", "tests"]
+exclude = ["build", "dist", "*.egg-info"]
+pythonVersion = "3.10"
+typeCheckingMode = "basic"
+
+[tool.pytest.ini_options]
+minversion = "6.0"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-* cp314-* cp314t-*"
+skip = "*-musllinux_*"
+build-verbosity = 1
+
+[tool.cibuildwheel.linux]
+archs = ["native"]  # Fast local builds; override in CI for multi-arch
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+
+[tool.uv]
+conflicts = []

@@ -1,0 +1,2 @@
+lib/libmccl.so.${mccl:Major} /usr/lib/${pkg:MultiArch}
+lib/libmccl.so.${mccl:Major}.${mccl:Minor}.${mccl:Patch} /usr/lib/${pkg:MultiArch}

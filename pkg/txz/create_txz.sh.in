@@ -1,0 +1,133 @@
+#!/bin/bash
+#
+# This file has been modified by Moore Threads Technology Co., Ltd.
+# Modifications for MCCL are Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
+#
+
+#
+# SPDX-FileCopyrightText: Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# See LICENSE.txt for more license information
+#
+
+# To run from $BUILDDIR/
+
+set -e
+
+BUILDDIR=`basename "$PWD"`
+BUILD_ROOT="$PWD"
+MCCL_ROOT="$(cd "$BUILD_ROOT/.." && pwd)"
+
+cd "$MCCL_ROOT"
+MCCL_MAJOR=${mccl:Major}
+MCCL_MINOR=${mccl:Minor}
+MCCL_PATCH=${mccl:Patch}
+MCCL_SUFFIX=${mccl:Suffix}
+MUSA_MAJOR=${musa:Major}
+MUSA_MINOR=${musa:Minor}
+PKG_REVISION=${pkg:Revision}
+PKG_ARCH=${pkg:Arch}
+MUSA_ARCHS=${pkg:MusaArchs}
+
+MCCLNAME="mccl_${MCCL_MAJOR}.${MCCL_MINOR}.${MCCL_PATCH}${MCCL_SUFFIX}-${PKG_REVISION}+musa${MUSA_MAJOR}.${MUSA_MINOR}_${PKG_ARCH}"
+
+if [ "$1" = "--print-name" ]; then
+  echo "$MCCLNAME"
+  exit 0
+fi
+
+BENCHMARK_DIR="$MCCL_ROOT/tools/mccl-test"
+EXAMPLES_DIR="$MCCL_ROOT/examples"
+TEMP_ROOT="$BUILD_ROOT/staging_root"
+
+generate_mccl_version() {
+  if [ ! -d "$MCCL_ROOT/version-query" ]; then
+    echo "Warning: version-query directory not found, skipping mccl_version."
+    return 0
+  fi
+
+  echo "Generating mccl_version..."
+  local VERSION_QUERY_BUILD_DIR="$BUILD_ROOT/version-query-build"
+  rm -rf "$VERSION_QUERY_BUILD_DIR"
+  cmake -DMUSA_ARCHS="$MUSA_ARCHS" -DCMAKE_INSTALL_PREFIX="$BUILD_ROOT" -S "$MCCL_ROOT/version-query" -B "$VERSION_QUERY_BUILD_DIR"
+  cmake --build "$VERSION_QUERY_BUILD_DIR"
+  cmake --install "$VERSION_QUERY_BUILD_DIR"
+
+  if [ ! -f "$BUILD_ROOT/bin/mccl_version" ]; then
+    echo "Error: Failed to generate $BUILD_ROOT/bin/mccl_version."
+    exit 1
+  fi
+}
+
+rm -rf "$TEMP_ROOT"
+mkdir -p "$TEMP_ROOT/$MCCLNAME"
+
+echo "Package Name: $MCCLNAME.txz"
+echo "Staging Area: $TEMP_ROOT/$MCCLNAME"
+
+[ -f "$MCCL_ROOT/install.sh" ] && cp -P "$MCCL_ROOT/install.sh" "$TEMP_ROOT/$MCCLNAME/"
+[ -f "$MCCL_ROOT/LICENSE.txt" ] && cp -P "$MCCL_ROOT/LICENSE.txt" "$TEMP_ROOT/$MCCLNAME/"
+[ -f "$MCCL_ROOT/ThirdPartyNotices.txt" ] && cp -P "$MCCL_ROOT/ThirdPartyNotices.txt" "$TEMP_ROOT/$MCCLNAME/"
+[ -f "$MCCL_ROOT/USER_GUIDE.md" ] && cp -P "$MCCL_ROOT/USER_GUIDE.md" "$TEMP_ROOT/$MCCLNAME/"
+
+if [ -d "$MCCL_ROOT/bin" ]; then
+  echo "Copying bin scripts..."
+  cp -rP "$MCCL_ROOT/bin" "$BUILD_ROOT/"
+fi
+
+if [ -d "$MCCL_ROOT/cmake" ]; then
+  echo "Copying cmake configs..."
+  rm -rf "$BUILD_ROOT/cmake"
+  cp -rP "$MCCL_ROOT/cmake" "$BUILD_ROOT/"
+fi
+
+generate_mccl_version
+
+if [ -d "$BENCHMARK_DIR/build" ]; then
+  echo "Copying benchmark build artifacts..."
+  mkdir -p "$BUILD_ROOT/mccl-test"
+  [ -f "$BENCHMARK_DIR/perftest.py" ] && cp -P "$BENCHMARK_DIR/perftest.py" "$BUILD_ROOT/mccl-test/"
+  rm -rf "$BUILD_ROOT/mccl-test/build"
+  cp -rP "$BENCHMARK_DIR/build" "$BUILD_ROOT/mccl-test/"
+fi
+
+if [ -d "$BENCHMARK_DIR/build-mpi" ]; then
+  echo "Copying MPI benchmark build artifacts..."
+  mkdir -p "$BUILD_ROOT/mccl-test-mpi"
+  [ -f "$BENCHMARK_DIR/perftest.py" ] && cp -P "$BENCHMARK_DIR/perftest.py" "$BUILD_ROOT/mccl-test-mpi/"
+  rm -rf "$BUILD_ROOT/mccl-test-mpi/build"
+  cp -rP "$BENCHMARK_DIR/build-mpi" "$BUILD_ROOT/mccl-test-mpi/build"
+fi
+
+if [ -d "$EXAMPLES_DIR" ]; then
+  echo "Copying example binaries..."
+  rm -rf "$BUILD_ROOT/examples"
+  mkdir -p "$BUILD_ROOT/examples/bin"
+  while IFS= read -r -d '' file; do
+    rel_path="${file#$EXAMPLES_DIR/}"
+    dest_dir="$BUILD_ROOT/examples/bin/$(dirname "$rel_path")"
+    mkdir -p "$dest_dir"
+    cp -P "$file" "$dest_dir/"
+  done < <(find "$EXAMPLES_DIR" -type f -perm -111 \
+    ! -name "*.o" \
+    ! -name "*.cc" \
+    ! -name "*.cu" \
+    ! -name "*.h" \
+    ! -name "Makefile" \
+    ! -path "*/.git/*" \
+    -print0)
+fi
+
+for dir in lib bin cmake include mccl-test mccl-test-mpi examples; do
+  if [ -d "$BUILD_ROOT/$dir" ]; then
+    echo "Archiving $dir..."
+    cp -rP "$BUILD_ROOT/$dir" "$TEMP_ROOT/$MCCLNAME/"
+  else
+    echo "Warning: Directory $BUILD_ROOT/$dir not found, skipping."
+  fi
+done
+
+echo "Creating archive..."
+tar -C "$TEMP_ROOT" -cJf "$MCCL_ROOT/$MCCLNAME.txz" "$MCCLNAME"
+rm -rf "$TEMP_ROOT"

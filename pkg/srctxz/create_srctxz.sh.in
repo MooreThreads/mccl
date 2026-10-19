@@ -1,0 +1,67 @@
+#!/bin/bash
+#
+# This file has been modified by Moore Threads Technology Co., Ltd.
+# Modifications for MCCL are Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
+#
+
+#
+# SPDX-FileCopyrightText: Copyright (c) 2017-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# See LICENSE.txt for more license information
+#
+
+# To run from $BUILDDIR/
+
+cd ..
+MCCLDIR=`basename $PWD`
+
+echo "Checking for unclean directory ..."
+git clean -x -i
+echo "Clean done."
+echo "Checking for uncommited files ..."
+if [ "`git status -s | wc -l`" != "0" ]; then
+  git status -s
+  echo "Some changes are not committed yet. Continue ? (Ctrl-C to abort)"
+  read
+fi
+
+cd ..
+MCCL_MAJOR=${mccl:Major}
+MCCL_MINOR=${mccl:Minor}
+MCCL_PATCH=${mccl:Patch}
+MCCL_SUFFIX=${mccl:Suffix}
+MCCL_BUILD=${pkg:Revision}
+
+MCCLNAME="mccl-src_${MCCL_MAJOR}.${MCCL_MINOR}.${MCCL_PATCH}${MCCL_SUFFIX}-${MCCL_BUILD}"
+if [ "${SRCTXZ_APITESTS}" = "1" ]; then
+  MCCLNAME+="-apitest"
+fi
+
+
+INCLUDE_TEST_ENTRIES=("apitest" "googletest" "gtest.mk")
+
+if [ "${SRCTXZ_APITESTS}" = "1" ]; then
+  # Exclude all entries inside test folder except those in INCLUDE_TEST_ENTRIES
+  for entry in $(ls $MCCLDIR/test); do
+    if [[ ! " ${INCLUDE_TEST_ENTRIES[@]} " =~ " $entry " ]]; then
+      EXCLUDE_TEST+=" --exclude $MCCLDIR/test/$entry"
+    fi
+  done
+else
+  # Exclude the entire test directory
+  EXCLUDE_TEST+=" --exclude test"
+fi
+
+tar --exclude fortran \
+    --exclude doc \
+    --exclude plc \
+    --exclude build \
+    --exclude ".git*" \
+    --exclude share \
+    --exclude ompi \
+    --exclude ext-net \
+    --exclude pkg/srctxz \
+    --exclude docker \
+    $EXCLUDE_TEST \
+    --transform "s/^$MCCLDIR/$MCCLNAME/" -Jcf $MCCLNAME.txz --owner=0 --group=0 $MCCLDIR

@@ -1,0 +1,78 @@
+#
+# This file has been modified by Moore Threads Technology Co., Ltd.
+# Modifications for MCCL are Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
+#
+
+# Copyright (c) 2015-2016, NVIDIA CORPORATION. All rights reserved.
+
+.idea/
+.shaders/
+
+# Prerequisites
+*.d
+*opencl_kernels_*
+
+# Compiled Object files
+MUSA-Runtime_build/
+*.slo
+*.lo
+*.o
+*.obj
+bazel-*
+caches/*
+**/__pycache__
+.cache/
+build/
+cmake-build-debug/
+cmake-build-release/
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+gr_umd_dist/
+gr_kmd_dist/
+install/
+
+# Fortran module files
+*.mod
+*.smod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# Logs
+*.log
+
+# Swap files of vim
+.*.sw*
+
+# Others
+*.un~
+apps
+.vscode
+.history
+test
+version.md
+.lock.gpu_*
+env.sh
+
+# temporary dirs and files
+nccl/
+
+# gcov files
+coverage_reports/
+unittest/bin/
+unittest/obj/

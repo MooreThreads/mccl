@@ -1,0 +1,220 @@
+/*************************************************************************
+ * This file has been modified by Moore Threads Technology Co., Ltd.
+ * Modifications for MCCL are Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
+ ************************************************************************/
+
+/*************************************************************************
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * See LICENSE.txt for more license information
+ *************************************************************************/
+
+#include "musa_runtime.h"
+#include "mccl.h"
+#include "utils.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+/*
+ * MCCL User Buffer Registration AllReduce Example
+ *
+ * This example demonstrates how to use MCCL's user buffer registration feature
+ * to optimize performance for repeated collective operations on the same
+ * buffers.
+ *
+ * Learning Objectives:
+ * - Learn how to register and deregister buffers with MCCL communicators
+ * - See the proper lifecycle management of registered buffers
+ *
+ */
+
+/*
+ * This function can be called inside an MPI rank or pthread thread. The
+ * initialization and broadcast are implemented in common/src/utils.cc for
+ * easier readability. For fully integrated examples using pthreads or MPI see
+ * examples in 01_communicators.
+ */
+void *allReduce(int my_rank, int total_ranks, int local_device,
+                int devices_per_rank) {
+
+  // ========================================================================
+  // STEP 1: Initialize MCCL Communicator and Setup
+  // ========================================================================
+
+  mcclUniqueId mccl_unique_id;
+  if (my_rank == 0) {
+    printf("Starting AllReduce example with %d ranks\n", total_ranks);
+    MCCLCHECK(mcclGetUniqueId(&mccl_unique_id));
+  }
+
+  // Distribute unique ID.
+  // This step ensures all ranks have the same unique ID for communicator
+  // creation
+  util_broadcast(0, my_rank, &mccl_unique_id);
+
+  // Set device context for this rank
+  // Each rank manages its assigned GPU device
+  MUSACHECK(musaSetDevice(local_device));
+
+  // Initialize MCCL communicator
+  // This creates the communication context for collective operations
+  mcclComm_t comm;
+  MCCLCHECK(mcclCommInitRank(&comm, total_ranks, mccl_unique_id, my_rank));
+  printf("  Rank %d communicator initialized using device %d\n", my_rank,
+         local_device);
+
+  // ========================================================================
+  // STEP 2: Allocate Memory Using MCCL Allocator
+  // ========================================================================
+
+  if (my_rank == 0) {
+    printf("User Buffer allocation:\n");
+  }
+  // Allocate memory - using larger buffers to demonstrate registration
+  // benefits
+  size_t count = 1024 * 1024; // 1M elements
+  size_t size_bytes = count * sizeof(float);
+
+  printf("  Rank %d allocating %.2f MB per buffer\n", my_rank,
+         (float)size_bytes / (1024 * 1024));
+
+  // Allocate buffers using MCCL allocator
+  // MCCL's allocator can provide optimized memory for communication
+  void *d_sendbuff;
+  void *d_recvbuff;
+  MCCLCHECK(mcclMemAlloc(&d_sendbuff, size_bytes));
+  MCCLCHECK(mcclMemAlloc(&d_recvbuff, size_bytes));
+
+  // ========================================================================
+  // STEP 3: Register Buffers with MCCL Communicator
+  // ========================================================================
+
+  // Register the buffers with MCCL
+  // This is the key optimization - buffers are pre-registered for efficiency
+  // The handles returned can be used to identify registered buffers
+  void *send_handle;
+  void *recv_handle;
+  MCCLCHECK(mcclCommRegister(comm, d_sendbuff, size_bytes, &send_handle));
+  MCCLCHECK(mcclCommRegister(comm, d_recvbuff, size_bytes, &recv_handle));
+
+  // ========================================================================
+  // STEP 4: Initialize Data and Prepare for Communication
+  // ========================================================================
+
+  // Initialize data - each rank contributes its rank value
+  // This creates a simple test pattern for verification
+  float *h_data = (float *)malloc(size_bytes);
+  for (size_t i = 0; i < count; i++) {
+    h_data[i] = (float)my_rank;
+  }
+  MUSACHECK(musaMemcpy(d_sendbuff, h_data, size_bytes, musaMemcpyHostToDevice));
+  printf("  Rank %d data initialized (value: %d)\n", my_rank, my_rank);
+
+  // Create stream for asynchronous operations
+  // Streams allow overlapping computation and communication
+  musaStream_t stream;
+  MUSACHECK(musaStreamCreate(&stream));
+
+  // ========================================================================
+  // STEP 5: Perform AllReduce Operation
+  // ========================================================================
+
+  if (my_rank == 0) {
+    printf("Starting AllReduce with %zu elements (%zu MB)\n", count,
+           size_bytes / (1024 * 1024));
+  }
+
+  // Perform AllReduce operation
+  // Since buffers are registered, this should have optimized performance
+  MCCLCHECK(mcclAllReduce(d_sendbuff, d_recvbuff, count, mcclFloat, mcclSum,
+                          comm, stream));
+
+  if (my_rank == 0) {
+    printf("AllReduce completed successfully\n");
+  }
+
+  // ========================================================================
+  // STEP 6: Verify Results and Validate Correctness
+  // ========================================================================
+
+  // Synchronize to ensure completion
+  MUSACHECK(musaStreamSynchronize(stream));
+
+  // Verify results (optional - copy back and check a few elements)
+  float *h_result = (float *)malloc(sizeof(float) * count);
+  MUSACHECK(musaMemcpy(h_result, d_recvbuff, sizeof(float) * count,
+                       musaMemcpyDeviceToHost));
+
+  // Each element should be the sum of all ranks
+  float expected_sum = (float)(total_ranks * (total_ranks - 1)) / 2;
+  bool all_ok = true;
+  if (my_rank == 0) {
+    printf("Verification - Expected: %.1f, Got: %.1f\n", expected_sum,
+           h_result[0]);
+
+    for (size_t i = 1; i < count; i++) {
+      if (fabsf(h_result[i] - expected_sum) > 0.001) {
+        printf(" Results verification failed at index %zu: Expected %.1f, Got "
+               "%.1f\n",
+               i, expected_sum, h_result[i]);
+        all_ok = false;
+        break;
+      }
+    }
+
+    if (all_ok) {
+      printf("Results verified correctly\n");
+    } else {
+      printf("Results verification failed\n");
+    }
+  }
+
+  // ========================================================================
+  // STEP 7: Cleanup and Resource Management
+  // ========================================================================
+
+  // Important: Cleanup must happen in the correct order
+  // 1. Free host memory
+  // 2. Deregister buffers from communicator
+  // 3. Free device memory
+  // 4. Destroy MUSA resources
+  // 5. Finalize and destroy MCCL communicator
+
+  free(h_data);
+  free(h_result);
+
+  // Deregister buffers from communicator
+  // This must happen before freeing the buffers or destroying the
+  // communicator
+  MCCLCHECK(mcclCommDeregister(comm, send_handle));
+  MCCLCHECK(mcclCommDeregister(comm, recv_handle));
+  printf("  Rank %d buffers deregistered\n", my_rank);
+
+  // Free device memory allocated by MCCL
+  MCCLCHECK(mcclMemFree(d_sendbuff));
+  MCCLCHECK(mcclMemFree(d_recvbuff));
+
+  // Destroy MUSA stream
+  MUSACHECK(musaStreamDestroy(stream));
+
+  // Finalize and destroy MCCL communicator
+  MCCLCHECK(mcclCommFinalize(comm));
+  MCCLCHECK(mcclCommDestroy(comm));
+
+  if (my_rank == 0) {
+    printf("All resources cleaned up successfully\n");
+  }
+
+  return NULL;
+}
+
+int main(int argc, char *argv[]) {
+  // Run example using the standard test framework
+  // This handles MPI/pthread initialization, device assignment, and cleanup
+  return run_example(argc, argv, allReduce);
+}

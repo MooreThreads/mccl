@@ -1,0 +1,4 @@
+bin/mcclras /usr/bin
+include/* /usr/include
+lib/libmccl.so /usr/lib/${pkg:MultiArch}
+lib/libmccl_static.a /usr/lib/${pkg:MultiArch}

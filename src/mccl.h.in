@@ -1,0 +1,846 @@
+/*************************************************************************
+ * This file has been modified by Moore Threads Technology Co., Ltd.
+ * Modifications for MCCL are Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
+ ************************************************************************/
+
+/*************************************************************************
+ * SPDX-FileCopyrightText: Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * See LICENSE.txt for more license information
+ *************************************************************************/
+
+#ifndef MCCL_H_
+#define MCCL_H_
+
+#include <musa_runtime.h>
+#include <musa_fp16.h>
+#if MUSART_VERSION >= 39300
+#include <musa_bf16.h>
+#endif
+#if __cplusplus && MUSART_VERSION >= 39380
+#include <musa_fp8.h>
+#endif
+
+#define MCCL_MAJOR ${mccl:Major}
+#define MCCL_MINOR ${mccl:Minor}
+#define MCCL_PATCH ${mccl:Patch}
+#define MCCL_SUFFIX "${mccl:Suffix}"
+
+#define MCCL_VERSION_CODE ${mccl:Version}
+#define MCCL_VERSION(X,Y,Z) (((X) <= 2 && (Y) <= 8) ? (X) * 1000 + (Y) * 100 + (Z) : (X) * 10000 + (Y) * 100 + (Z))
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include <limits.h>
+#include <stdint.h>
+
+/* Opaque handle to communicator */
+typedef struct mcclComm* mcclComm_t;
+typedef struct mcclWindow_vidmem* mcclWindow_t;
+typedef struct mcclParamHandle mcclParamHandle_t;
+struct mcclMultimemHandle {
+  void* mcBasePtr;
+};
+typedef struct mcclMultimemHandle mcclMultimemHandle_t;
+#define MCCL_MULTIMEM_HANDLE_DEFINED 1
+#define MCCL_COMM_NULL NULL
+
+#define MCCL_UNIQUE_ID_BYTES 128
+typedef struct { char internal[MCCL_UNIQUE_ID_BYTES]; } mcclUniqueId;
+
+/* Error type */
+typedef enum { mcclSuccess                 =  0,
+               mcclUnhandledMusaError      =  1,
+               mcclSystemError             =  2,
+               mcclInternalError           =  3,
+               mcclInvalidArgument         =  4,
+               mcclInvalidUsage            =  5,
+               mcclRemoteError             =  6,
+               mcclInProgress              =  7,
+               mcclNumResults              =  8 } mcclResult_t;
+
+#define MCCL_CONFIG_UNDEF_INT INT_MIN
+#define MCCL_CONFIG_UNDEF_PTR NULL
+#define MCCL_SPLIT_NOCOLOR -1
+#define MCCL_UNDEF_FLOAT -1.0f
+
+/* Window Registration flags */
+#define MCCL_WIN_DEFAULT 0x00
+#define MCCL_WIN_COLL_SYMMETRIC 0x01
+#define MCCL_WIN_STRICT_ORDERING 0x02
+
+#define MCCL_WIN_REQUIRED_ALIGNMENT 4096
+
+/* Magic/version for extensible API structs (matches NCCL-style usage). */
+#define MCCL_API_MAGIC 0xcafebeefU
+
+/* GIN backend classification (numeric values aligned with NCCL ncclGinType_t). */
+typedef enum {
+  MCCL_GIN_TYPE_NONE = 0,
+  MCCL_GIN_TYPE_PROXY = 2,
+  MCCL_GIN_TYPE_GDAKI = 3,
+} mcclGinType_t;
+
+/* Communicator capability query (host). Initialize with MCCL_COMM_PROPERTIES_INITIALIZER. */
+typedef struct mcclCommProperties {
+  size_t size;
+  unsigned int magic;
+  unsigned int version;
+  int rank;
+  int nRanks;
+  int musaDev;
+  int nvmlDev;
+  int deviceApiSupport;
+  int multimemSupport;
+  mcclGinType_t ginType;
+  int nLsaTeams;
+  int hostRmaSupport;
+  mcclGinType_t railedGinType;
+} mcclCommProperties;
+
+#define MCCL_COMM_PROPERTIES_INITIALIZER { \
+  sizeof(mcclCommProperties), \
+  MCCL_API_MAGIC, \
+  MCCL_VERSION(MCCL_MAJOR, MCCL_MINOR, MCCL_PATCH), \
+  0, 0, 0, 0, 0, 0, MCCL_GIN_TYPE_NONE, 0, 0, MCCL_GIN_TYPE_NONE \
+}
+
+/* MCCL performance policy */
+#define MCCL_CTA_POLICY_DEFAULT 0x00
+#define MCCL_CTA_POLICY_EFFICIENCY 0x01
+#define MCCL_CTA_POLICY_ZERO 0x02
+
+/* mcclCommShrink flags*/
+#define MCCL_SHRINK_DEFAULT 0x00 /* shrink the parent communicator */
+#define MCCL_SHRINK_ABORT 0x01   /* First, terminate ongoing parent operations, and then shrink the parent communicator */
+
+/* mcclCommRevoke flags */
+#define MCCL_REVOKE_DEFAULT 0x00 /* reserved for future use; must be 0 */
+
+/* Communicator configuration. Users can assign value to attributes to specify the
+ * behavior of a communicator. */
+typedef struct mcclConfig {
+  /* attributes that users should never touch. */
+  size_t size;
+  unsigned int magic;
+  unsigned int version;
+  /* attributes that users are able to customize. */
+  int blocking;
+  int cgaClusterSize;
+  int minCTAs;
+  int maxCTAs;
+  const char *netName;
+  int splitShare;
+  int trafficClass;
+  const char *commName;
+  int collnetEnable;
+  int CTAPolicy;
+  int shrinkShare;
+  int mtlsCTAs;
+  int nChannelsPerNetPeer;
+  int mtlinkCentricSched;
+  int numRmaCtx;
+  int graphUsageMode;
+  int maxP2pPeers;
+} mcclConfig_t;
+
+/* Config initializer must be assigned to initialize config structure when it is created.
+ * Not initialized config will result in MCCL error. */
+#define MCCL_CONFIG_INITIALIZER {                                       \
+  sizeof(mcclConfig_t), /* size */                                      \
+  0xcafebeef,           /* magic */                                     \
+  MCCL_VERSION(MCCL_MAJOR, MCCL_MINOR, MCCL_PATCH), /* version */       \
+  MCCL_CONFIG_UNDEF_INT,                    /* blocking */              \
+  MCCL_CONFIG_UNDEF_INT,                    /* cgaClusterSize */        \
+  MCCL_CONFIG_UNDEF_INT,                    /* minCTAs */               \
+  MCCL_CONFIG_UNDEF_INT,                    /* maxCTAs */               \
+  MCCL_CONFIG_UNDEF_PTR,                    /* netName */               \
+  MCCL_CONFIG_UNDEF_INT,                    /* splitShare */            \
+  MCCL_CONFIG_UNDEF_INT,                    /* trafficClass */          \
+  MCCL_CONFIG_UNDEF_PTR,                    /* commName */              \
+  MCCL_CONFIG_UNDEF_INT,                    /* collnetEnable */         \
+  MCCL_CONFIG_UNDEF_INT,                    /* CTAPolicy */             \
+  MCCL_CONFIG_UNDEF_INT,                    /* shrinkShare */           \
+  MCCL_CONFIG_UNDEF_INT,                    /* mtlsCTAs */              \
+  MCCL_CONFIG_UNDEF_INT,                    /* nChannelsPerNetPeer */   \
+  MCCL_CONFIG_UNDEF_INT,                    /* mtlinkCentricSched */    \
+  MCCL_CONFIG_UNDEF_INT,                    /* numRmaCtx */             \
+  MCCL_CONFIG_UNDEF_INT,                    /* graphUsageMode */        \
+  MCCL_CONFIG_UNDEF_INT,                    /* maxP2pPeers */           \
+}
+
+/* This struct will be used by mcclGroupSimulateEnd() API to query information about simulation. */
+typedef struct mcclSimInfo_v22200 {
+    size_t size;
+    unsigned int magic;
+    unsigned int version;
+    float estimatedTime;
+} mcclSimInfo_t;
+
+/* MCCL_SIM_INFO_INITIALIZER must be assigned to initialize simInfo structure when it is created.
+ * Not initialized simInfo will result in MCCL error. */
+#define MCCL_SIM_INFO_INITIALIZER {                                         \
+  sizeof(mcclSimInfo_t),                            /* size */              \
+  0x74685283,                                       /* magic */             \
+  MCCL_VERSION(MCCL_MAJOR, MCCL_MINOR, MCCL_PATCH), /* version */           \
+  MCCL_UNDEF_FLOAT                                  /* estimated time */    \
+}
+
+/* MCCL malloc and free function for all types of MCCL optimizations
+ * (e.g. user buffer registration). The actual allocated size might
+ * be larger than requested due to granularity requirement. */
+mcclResult_t  mcclMemAlloc(void** ptr, size_t size);
+mcclResult_t pmcclMemAlloc(void** ptr, size_t size);
+
+mcclResult_t  mcclMemFree(void *ptr);
+mcclResult_t pmcclMemFree(void *ptr);
+
+/* Return the MCCL_VERSION_CODE of the MCCL library in the supplied integer.
+ * This integer is coded with the MAJOR, MINOR and PATCH level of the
+ * MCCL library
+ */
+mcclResult_t  mcclGetVersion(int *version);
+mcclResult_t pmcclGetVersion(int *version);
+
+/* Generates an Id to be used in mcclCommInitRank. mcclGetUniqueId should be
+ * called once and the Id should be distributed to all ranks in the
+ * communicator before calling mcclCommInitRank. */
+mcclResult_t  mcclGetUniqueId(mcclUniqueId* uniqueId);
+mcclResult_t pmcclGetUniqueId(mcclUniqueId* uniqueId);
+
+/* Create a new communicator (multi thread/process version) with a configuration
+ * set by users. */
+mcclResult_t  mcclCommInitRankConfig(mcclComm_t* comm, int nranks, mcclUniqueId commId, int rank, mcclConfig_t* config);
+mcclResult_t pmcclCommInitRankConfig(mcclComm_t* comm, int nranks, mcclUniqueId commId, int rank, mcclConfig_t* config);
+
+/* Creates a new communicator (multi thread/process version).
+ * rank must be between 0 and nranks-1 and unique within a communicator clique.
+ * Each rank is associated to a MUSA device, which has to be set before calling
+ * mcclCommInitRank.
+ * mcclCommInitRank implicitly syncronizes with other ranks, so it must be
+ * called by different threads/processes or use mcclGroupStart/mcclGroupEnd. */
+mcclResult_t  mcclCommInitRank(mcclComm_t* comm, int nranks, mcclUniqueId commId, int rank);
+mcclResult_t pmcclCommInitRank(mcclComm_t* comm, int nranks, mcclUniqueId commId, int rank);
+
+/* Creates a clique of communicators (single process version).
+ * This is a convenience function to create a single-process communicator clique.
+ * Returns an array of ndev newly initialized communicators in comm.
+ * comm should be pre-allocated with size at least ndev*sizeof(mcclComm_t).
+ * If devlist is NULL, the first ndev MUSA devices are used.
+ * Order of devlist defines user-order of processors within the communicator. */
+mcclResult_t  mcclCommInitAll(mcclComm_t* comm, int ndev, const int* devlist);
+mcclResult_t pmcclCommInitAll(mcclComm_t* comm, int ndev, const int* devlist);
+
+/* Finalize a communicator. mcclCommFinalize flushes all issued communications,
+ * and marks communicator state as mcclInProgress. The state will change to mcclSuccess
+ * when the communicator is globally quiescent and related resources are freed; then,
+ * calling mcclCommDestroy can locally free the rest of the resources (e.g. communicator
+ * itself) without blocking. */
+mcclResult_t  mcclCommFinalize(mcclComm_t comm);
+mcclResult_t pmcclCommFinalize(mcclComm_t comm);
+
+/* Frees local resources associated with communicator object. */
+mcclResult_t  mcclCommDestroy(mcclComm_t comm);
+mcclResult_t pmcclCommDestroy(mcclComm_t comm);
+
+/* Frees resources associated with communicator object and aborts any operations
+ * that might still be running on the device. */
+mcclResult_t  mcclCommAbort(mcclComm_t comm);
+mcclResult_t pmcclCommAbort(mcclComm_t comm);
+
+/* Revoke a communicator. mcclCommRevoke stops all in-flight operations
+ * and marks communicator state as mcclInProgress. The state will change to mcclSuccess
+ * when the communicator is quiescent; then, management operations (destroy, split,
+ * shrink) can proceed safely. Calling mcclCommFinalize after revoke is invalid.
+ * Additionally, resource sharing via splitShare/shrinkShare is disabled while revoked.
+ * revokeFlags must be MCCL_REVOKE_DEFAULT (0). */
+mcclResult_t  mcclCommRevoke(mcclComm_t comm, int revokeFlags);
+mcclResult_t pmcclCommRevoke(mcclComm_t comm, int revokeFlags);
+
+/* Creates one or more communicators from an existing one.
+ * Ranks with the same color will end up in the same communicator.
+ * Within the new communicator, key will be used to order ranks.
+ * MCCL_SPLIT_NOCOLOR as color will indicate the rank will not be part of any group
+ * and will therefore return a NULL communicator.
+ * If config is NULL, the new communicator will inherit the original communicator's
+ * configuration*/
+mcclResult_t  mcclCommSplit(mcclComm_t comm, int color, int key, mcclComm_t *newcomm, mcclConfig_t* config);
+mcclResult_t pmcclCommSplit(mcclComm_t comm, int color, int key, mcclComm_t *newcomm, mcclConfig_t* config);
+
+/* Shrink existing communicator.
+ * Ranks in excludeRanksList will be removed form the existing communicator.
+ * Within the new communicator, ranks will be re-ordered to fill the gap of removed ones.
+ * If config is NULL, the new communicator will inherit the original communicator's configuration
+ * The flag enables MCCL to adapt to various states of the parent communicator, see MCCL_SHRINK flags.*/
+mcclResult_t  mcclCommShrink(mcclComm_t comm, int* excludeRanksList, int excludeRanksCount, mcclComm_t* newcomm, mcclConfig_t* config, int shrinkFlags);
+mcclResult_t pmcclCommShrink(mcclComm_t comm, int* excludeRanksList, int excludeRanksCount, mcclComm_t* newcomm, mcclConfig_t* config, int shrinkFlags);
+
+/* Generate per-communicator unique ID for grow.
+ * Constraints:
+ * - Cannot generate a new UID while a previous UID is unconsumed
+ * - Each UID can only be used once (no reuse after consumption)
+ * - Must wait for grow operation to complete before calling again */
+mcclResult_t  mcclCommGetUniqueId(mcclComm_t comm, mcclUniqueId* uniqueId);
+mcclResult_t pmcclCommGetUniqueId(mcclComm_t comm, mcclUniqueId* uniqueId);
+
+/* Grow an existing communicator to nRanks total ranks.
+ * Existing ranks call with comm != NULL and rank == -1. Existing ranks usually
+ * pass uniqueId == NULL; when growing from a single-rank communicator, pass the
+ * uniqueId generated by mcclCommGetUniqueId on that existing rank.
+ * New ranks call with comm == NULL, a uniqueId generated from the old communicator,
+ * and their rank in the grown communicator. */
+mcclResult_t  mcclCommGrow(mcclComm_t comm, int nRanks, const mcclUniqueId* uniqueId, int rank, mcclComm_t* newcomm, mcclConfig_t* config);
+mcclResult_t pmcclCommGrow(mcclComm_t comm, int nRanks, const mcclUniqueId* uniqueId, int rank, mcclComm_t* newcomm, mcclConfig_t* config);
+
+/* Bitmask flags accepted by mcclCommSuspend. */
+#define MCCL_SUSPEND_MEM 0x01
+
+/* Suspend selected communicator resources.
+ * Collective across all ranks in comm; every rank must call this function
+ * with identical flags. The flags argument is a bitmask; currently only
+ * MCCL_SUSPEND_MEM is supported.
+ * The caller must ensure no user kernel is accessing MCCL-tracked dynamic
+ * memory before the call. Implementations may synchronize the current device
+ * before releasing tracked allocations.
+ * Host-side communicator memory-management calls on the same communicator
+ * must be externally serialized. In particular, do not overlap this call
+ * with collectives, mcclCommResume, mcclCommMemStats, or
+ * mcclCommWindowRegister/mcclCommWindowDeregister.
+ * The call returns only after the requested suspend work has completed on
+ * the communicator, even when the communicator was created as non-blocking.
+ * Returns mcclInvalidUsage when communicator memory management is disabled.
+ * Split/share communicators are not supported.
+ * On failure the communicator memory state becomes unusable except for
+ * destroy/cleanup. After such a failure only mcclCommDestroy is guaranteed;
+ * mcclCommFinalize, mcclCommMemStats, mcclCommWindowRegister, and
+ * mcclCommWindowDeregister are not guaranteed to succeed. */
+mcclResult_t  mcclCommSuspend(mcclComm_t comm, int flags);
+mcclResult_t pmcclCommSuspend(mcclComm_t comm, int flags);
+
+/* Resume resources previously suspended by a successful mcclCommSuspend.
+ * Collective across all ranks in comm.
+ * Host-side communicator memory-management calls on the same communicator
+ * must be externally serialized. In particular, do not overlap this call
+ * with collectives, mcclCommSuspend, mcclCommMemStats, or
+ * mcclCommWindowRegister/mcclCommWindowDeregister.
+ * The call returns only after the requested resume work has completed on
+ * the communicator, even when the communicator was created as non-blocking.
+ * Returns mcclInvalidUsage when communicator memory management is disabled.
+ * Split/share communicators are not supported.
+ * On failure the communicator memory state becomes unusable except for
+ * destroy/cleanup. After such a failure only mcclCommDestroy is guaranteed;
+ * mcclCommFinalize, mcclCommMemStats, mcclCommWindowRegister, and
+ * mcclCommWindowDeregister are not guaranteed to succeed. */
+mcclResult_t  mcclCommResume(mcclComm_t comm);
+mcclResult_t pmcclCommResume(mcclComm_t comm);
+
+typedef enum {
+  /* Logical bytes of tracked suspendable memory that could be released by
+   * mcclCommSuspend, including imported peer memory. This value does not
+   * represent currently released physical GPU memory and does not change
+   * across suspend/resume transitions. */
+  mcclStatGpuMemSuspend = 0,
+  /* Boolean state bit: 1 if the communicator memory manager is currently
+   * suspended, 0 otherwise. This does not guarantee that any physical GPU
+   * memory bytes were released. */
+  mcclStatGpuMemSuspended = 1,
+  /* Bytes of tracked persistent memory, including imported peer memory. */
+  mcclStatGpuMemPersist = 2,
+  /* Total bytes of tracked memory, including imported peer memory. This is
+   * guaranteed to equal mcclStatGpuMemPersist + mcclStatGpuMemSuspend. */
+  mcclStatGpuMemTotal = 3
+} mcclCommMemStat_t;
+
+/* Query communicator memory tracked by MCCL.
+ * Size-valued stats are returned in bytes and reflect only memory that was
+ * successfully enrolled into the communicator memory manager.
+ * Concurrent mcclCommMemStats calls are only supported when no other
+ * communicator memory-management host API is in flight on the same
+ * communicator.
+ * Returns mcclInvalidUsage when communicator memory management is disabled or
+ * when the manager is in a transient/error state. */
+mcclResult_t  mcclCommMemStats(mcclComm_t comm, mcclCommMemStat_t stat, uint64_t* value);
+mcclResult_t pmcclCommMemStats(mcclComm_t comm, mcclCommMemStat_t stat, uint64_t* value);
+
+/* Creates a new communicator (multi thread/process version), similar to mcclCommInitRankConfig.
+ * Allows to use more than one mcclUniqueId (up to one per rank), indicated by nId, to accelerate the init operation.
+ * The number of mcclUniqueIds and their order must be the same for every rank.
+ */
+mcclResult_t mcclCommInitRankScalable(mcclComm_t* newcomm, int nranks, int myrank, int nId, mcclUniqueId* commIds, mcclConfig_t* config);
+mcclResult_t pmcclCommInitRankScalable(mcclComm_t* newcomm, int nranks, int myrank, int nId, mcclUniqueId* commIds, mcclConfig_t* config);
+
+/* Returns a string for each error code. */
+const char*  mcclGetErrorString(mcclResult_t result);
+const char* pmcclGetErrorString(mcclResult_t result);
+
+/* Returns a human-readable message of the last error that occurred. */
+const char*  mcclGetLastError(mcclComm_t comm);
+const char* pmcclGetLastError(mcclComm_t comm);
+
+/* Reload environment variables that determine logging. */
+__attribute__ ((deprecated("mcclResetDebugInit is not supported as part of the MCCL API and will be removed in the future")))
+void  mcclResetDebugInit();
+__attribute__ ((deprecated("pmcclResetDebugInit is not supported as part of the MCCL API and will be removed in the future")))
+void pmcclResetDebugInit();
+
+/* Checks whether the comm has encountered any asynchronous errors */
+mcclResult_t  mcclCommGetAsyncError(mcclComm_t comm, mcclResult_t *asyncError);
+mcclResult_t pmcclCommGetAsyncError(mcclComm_t comm, mcclResult_t *asyncError);
+
+/* Gets the number of ranks in the communicator clique. */
+mcclResult_t  mcclCommCount(const mcclComm_t comm, int* count);
+mcclResult_t pmcclCommCount(const mcclComm_t comm, int* count);
+
+/* Returns the musa device number associated with the communicator. */
+mcclResult_t  mcclCommMuDevice(const mcclComm_t comm, int* device);
+mcclResult_t pmcclCommMuDevice(const mcclComm_t comm, int* device);
+
+/* Returns the user-ordered "rank" associated with the communicator. */
+mcclResult_t  mcclCommUserRank(const mcclComm_t comm, int* rank);
+mcclResult_t pmcclCommUserRank(const mcclComm_t comm, int* rank);
+
+/* Returns whether CE (Copy Engine) collectives are active for this communicator.
+ * Sets *enabled to 1 if CTAPolicy==ZERO, symmetric memory is supported, the
+ * communicator is single-node, and at least one CE collective graph (AllReduce
+ * or ReduceScatter) has been initialized; 0 otherwise. */
+mcclResult_t  mcclCommCeEnabled(const mcclComm_t comm, int* enabled);
+mcclResult_t pmcclCommCeEnabled(const mcclComm_t comm, int* enabled);
+
+/* Register MUSA buffer for zero-copy operation */
+mcclResult_t  mcclCommRegister(const mcclComm_t comm, void* buff, size_t size, void** handle);
+mcclResult_t pmcclCommRegister(const mcclComm_t comm, void* buff, size_t size, void** handle);
+
+/* Deregister MUSA buffer */
+mcclResult_t  mcclCommDeregister(const mcclComm_t comm, void* handle);
+mcclResult_t pmcclCommDeregister(const mcclComm_t comm, void* handle);
+
+/* Register memory window  */
+mcclResult_t  mcclCommWindowRegister(mcclComm_t comm, void* buff, size_t size, mcclWindow_t* win, int winFlags);
+mcclResult_t pmcclCommWindowRegister(mcclComm_t comm, void* buff, size_t size, mcclWindow_t* win, int winFlags);
+
+/* Deregister symmetric memory */
+mcclResult_t  mcclCommWindowDeregister(mcclComm_t comm, mcclWindow_t win);
+mcclResult_t pmcclCommWindowDeregister(mcclComm_t comm, mcclWindow_t win);
+
+/* Get the user pointer associated with a registered window.
+ * When symmetric registration is unsupported for the communicator, win must
+ * be NULL; the function stores NULL in *outUserPtr and returns mcclSuccess
+ * without dereferencing win. This special-case success path is intended for
+ * capability probing and fallback only; applications should not treat it as
+ * generic argument validation. On communicators that do support symmetric
+ * registration, win must be non-NULL and passing NULL returns
+ * mcclInvalidArgument.
+ * The returned pointer is the process-local address originally passed to
+ * mcclCommWindowRegister and is not guaranteed to remain valid after the
+ * window is deregistered, and it must not be dereferenced from any other
+ * rank or process. */
+mcclResult_t  mcclWinGetUserPtr(mcclComm_t comm, mcclWindow_t win, void** outUserPtr);
+mcclResult_t pmcclWinGetUserPtr(mcclComm_t comm, mcclWindow_t win, void** outUserPtr);
+
+/* Query communicator capabilities (GIN, device API, etc.). props must use MCCL_COMM_PROPERTIES_INITIALIZER. */
+mcclResult_t mcclCommQueryProperties(mcclComm_t comm, mcclCommProperties* props);
+
+/* Host-side LSA pointer for a symmetric window (device mcclWindow_t). */
+mcclResult_t mcclGetLsaDevicePointer(mcclWindow_t win, size_t offset, int lsaRank, void** outPtr);
+mcclResult_t mcclGetPeerDevicePointer(mcclWindow_t win, size_t offset, int peer, void** outPtr);
+mcclResult_t mcclGetMultimemDevicePointer(mcclWindow_t win, size_t offset, mcclMultimemHandle_t multimem, void** outPtr);
+mcclResult_t mcclGetLsaMultimemDevicePointer(mcclWindow_t win, size_t offset, void** outPtr);
+
+/* Bind a parameter key such as "MCCL_BUFFSIZE" to an opaque handle. */
+mcclResult_t  mcclParamBind(mcclParamHandle_t** out, const char* key);
+mcclResult_t pmcclParamBind(mcclParamHandle_t** out, const char* key);
+
+mcclResult_t  mcclParamGetI8(mcclParamHandle_t* h, int8_t* out);
+mcclResult_t pmcclParamGetI8(mcclParamHandle_t* h, int8_t* out);
+mcclResult_t  mcclParamGetI16(mcclParamHandle_t* h, int16_t* out);
+mcclResult_t pmcclParamGetI16(mcclParamHandle_t* h, int16_t* out);
+mcclResult_t  mcclParamGetI32(mcclParamHandle_t* h, int32_t* out);
+mcclResult_t pmcclParamGetI32(mcclParamHandle_t* h, int32_t* out);
+mcclResult_t  mcclParamGetI64(mcclParamHandle_t* h, int64_t* out);
+mcclResult_t pmcclParamGetI64(mcclParamHandle_t* h, int64_t* out);
+mcclResult_t  mcclParamGetU8(mcclParamHandle_t* h, uint8_t* out);
+mcclResult_t pmcclParamGetU8(mcclParamHandle_t* h, uint8_t* out);
+mcclResult_t  mcclParamGetU16(mcclParamHandle_t* h, uint16_t* out);
+mcclResult_t pmcclParamGetU16(mcclParamHandle_t* h, uint16_t* out);
+mcclResult_t  mcclParamGetU32(mcclParamHandle_t* h, uint32_t* out);
+mcclResult_t pmcclParamGetU32(mcclParamHandle_t* h, uint32_t* out);
+mcclResult_t  mcclParamGetU64(mcclParamHandle_t* h, uint64_t* out);
+mcclResult_t pmcclParamGetU64(mcclParamHandle_t* h, uint64_t* out);
+/* Return the current parameter value as a string representation.
+ * The returned pointer is owned by MCCL and remains valid only for a bounded number
+ * of subsequent parameter API calls on the same process. */
+mcclResult_t  mcclParamGetStr(mcclParamHandle_t* h, const char** out);
+mcclResult_t pmcclParamGetStr(mcclParamHandle_t* h, const char** out);
+mcclResult_t  mcclParamGet(mcclParamHandle_t* h, void* out, int maxLen, int* len);
+mcclResult_t pmcclParamGet(mcclParamHandle_t* h, void* out, int maxLen, int* len);
+/* Query a parameter by key and return its string representation.
+ * The returned pointer is owned by MCCL and remains valid only for a bounded number
+ * of subsequent parameter API calls on the same process. */
+mcclResult_t  mcclParamGetParameter(const char* key, const char** value, int* valueLen);
+mcclResult_t pmcclParamGetParameter(const char* key, const char** value, int* valueLen);
+/* Return a snapshot of registered parameter keys.
+ * The returned table is owned by MCCL and remains valid only for a bounded number
+ * of subsequent parameter API calls on the same process. */
+mcclResult_t  mcclParamGetAllParameterKeys(const char*** table, int* tableLen);
+mcclResult_t pmcclParamGetAllParameterKeys(const char*** table, int* tableLen);
+/* Dump registered parameters to stdout. */
+void mcclParamDumpAll(void);
+void pmcclParamDumpAll(void);
+
+/* Reduction operation selector */
+typedef enum { mcclNumOps_dummy = 5 } mcclRedOp_dummy_t;
+typedef enum { mcclSum        = 0,
+               mcclProd       = 1,
+               mcclMax        = 2,
+               mcclMin        = 3,
+               mcclAvg        = 4,
+               /* mcclNumOps: The number of built-in mcclRedOp_t values. Also
+                * serves as the least possible value for dynamic mcclRedOp_t's
+                * as constructed by mcclRedOpCreate*** functions. */
+               mcclNumOps     = 5,
+               /* mcclMaxRedOp: The largest valid value for mcclRedOp_t.
+                * It is defined to be the largest signed value (since compilers
+                * are permitted to use signed enums) that won't grow
+                * sizeof(mcclRedOp_t) when compared to previous MCCL versions to
+                * maintain ABI compatibility. */
+               mcclMaxRedOp   = 0x7fffffff>>(32-8*sizeof(mcclRedOp_dummy_t))
+             } mcclRedOp_t;
+
+/* Data types */
+typedef enum { mcclInt8       = 0, mcclChar       = 0,
+               mcclUint8      = 1,
+               mcclInt32      = 2, mcclInt        = 2,
+               mcclUint32     = 3,
+               mcclInt64      = 4,
+               mcclUint64     = 5,
+               mcclFloat16    = 6, mcclHalf       = 6,
+               mcclFloat32    = 7, mcclFloat      = 7,
+               mcclFloat64    = 8, mcclDouble     = 8,
+               mcclBfloat16   = 9,
+               mcclFloat8e4m3 = 10,
+               mcclFloat8e5m2 = 11,
+               mcclNumTypes   = 12
+} mcclDataType_t;
+
+/* mcclScalarResidence_t: Location and dereferencing logic for scalar arguments. */
+typedef enum {
+  /* mcclScalarDevice: The scalar is in device-visible memory and will be
+   * dereferenced while the collective is running. */
+  mcclScalarDevice = 0,
+
+  /* mcclScalarHostImmediate: The scalar is in host-visible memory and will be
+   * dereferenced before the mcclRedOpCreate***() function returns. */
+  mcclScalarHostImmediate = 1
+} mcclScalarResidence_t;
+
+/*
+ * mcclRedOpCreatePreMulSum
+ *
+ * Creates a new reduction operator which pre-multiplies input values by a given
+ * scalar locally before reducing them with peer values via summation. For use
+ * only with collectives launched against *comm* and *datatype*. The
+ * *residence* argument indicates how/when the memory pointed to by *scalar*
+ * will be dereferenced. Upon return, the newly created operator's handle
+ * is stored in *op*.
+ */
+mcclResult_t  mcclRedOpCreatePreMulSum(mcclRedOp_t *op, void *scalar, mcclDataType_t datatype, mcclScalarResidence_t residence, mcclComm_t comm);
+mcclResult_t pmcclRedOpCreatePreMulSum(mcclRedOp_t *op, void *scalar, mcclDataType_t datatype, mcclScalarResidence_t residence, mcclComm_t comm);
+
+/*
+ * mcclRedOpDestroy
+ *
+ * Destroys the reduction operator *op*. The operator must have been created by
+ * mcclRedOpCreatePreMul with the matching communicator *comm*. An operator may be
+ * destroyed as soon as the last MCCL function which is given that operator returns.
+ */
+mcclResult_t mcclRedOpDestroy(mcclRedOp_t op, mcclComm_t comm);
+mcclResult_t pmcclRedOpDestroy(mcclRedOp_t op, mcclComm_t comm);
+
+/*
+ * Collective communication operations
+ *
+ * Collective communication operations must be called separately for each
+ * communicator in a communicator clique.
+ *
+ * They return when operations have been enqueued on the MUSA stream.
+ *
+ * Since they may perform inter-CPU synchronization, each call has to be done
+ * from a different thread or process, or need to use Group Semantics (see
+ * below).
+ */
+
+/*
+ * Reduce
+ *
+ * Reduces data arrays of length count in sendbuff into recvbuff using op
+ * operation.
+ * recvbuff may be NULL on all calls except for root device.
+ * root is the rank (not the MUSA device) where data will reside after the
+ * operation is complete.
+ *
+ * In-place operation will happen if sendbuff == recvbuff.
+ */
+mcclResult_t  mcclReduce(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    mcclRedOp_t op, int root, mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclReduce(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype,
+    mcclRedOp_t op, int root, mcclComm_t comm, musaStream_t stream);
+
+/*
+ * (deprecated) Broadcast (in-place)
+ *
+ * Copies count values from root to all other devices.
+ * root is the rank (not the MUSA device) where data resides before the
+ * operation is started.
+ *
+ * This operation is implicitely in place.
+ */
+mcclResult_t  mcclBcast(void* buff, size_t count, mcclDataType_t datatype, int root,
+    mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclBcast(void* buff, size_t count, mcclDataType_t datatype, int root,
+    mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Broadcast
+ *
+ * Copies count values from root to all other devices.
+ * root is the rank (not the MUSA device) where data resides before the
+ * operation is started.
+ *
+ * In-place operation will happen if sendbuff == recvbuff.
+ */
+mcclResult_t  mcclBroadcast(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype, int root,
+    mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclBroadcast(const void* sendbuff, void* recvbuff, size_t count, mcclDataType_t datatype, int root,
+    mcclComm_t comm, musaStream_t stream);
+
+/*
+ * All-Reduce
+ *
+ * Reduces data arrays of length count in sendbuff using op operation, and
+ * leaves identical copies of result on each recvbuff.
+ *
+ * In-place operation will happen if sendbuff == recvbuff.
+ */
+mcclResult_t  mcclAllReduce(const void* sendbuff, void* recvbuff, size_t count,
+    mcclDataType_t datatype, mcclRedOp_t op, mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclAllReduce(const void* sendbuff, void* recvbuff, size_t count,
+    mcclDataType_t datatype, mcclRedOp_t op, mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Reduce-Scatter
+ *
+ * Reduces data in sendbuff using op operation and leaves reduced result
+ * scattered over the devices so that recvbuff on rank i will contain the i-th
+ * block of the result.
+ * Assumes sendcount is equal to nranks*recvcount, which means that sendbuff
+ * should have a size of at least nranks*recvcount elements.
+ *
+ * In-place operations will happen if recvbuff == sendbuff + rank * recvcount.
+ */
+mcclResult_t  mcclReduceScatter(const void* sendbuff, void* recvbuff,
+    size_t recvcount, mcclDataType_t datatype, mcclRedOp_t op, mcclComm_t comm,
+    musaStream_t stream);
+mcclResult_t pmcclReduceScatter(const void* sendbuff, void* recvbuff,
+    size_t recvcount, mcclDataType_t datatype, mcclRedOp_t op, mcclComm_t comm,
+    musaStream_t stream);
+
+/*
+ * All-Gather
+ *
+ * Each device gathers sendcount values from other GPUs into recvbuff,
+ * receiving data from rank i at offset i*sendcount.
+ * Assumes recvcount is equal to nranks*sendcount, which means that recvbuff
+ * should have a size of at least nranks*sendcount elements.
+ *
+ * In-place operations will happen if sendbuff == recvbuff + rank * sendcount.
+ */
+mcclResult_t  mcclAllGather(const void* sendbuff, void* recvbuff, size_t sendcount,
+    mcclDataType_t datatype, mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclAllGather(const void* sendbuff, void* recvbuff, size_t sendcount,
+    mcclDataType_t datatype, mcclComm_t comm, musaStream_t stream);
+
+/*
+ * All-to-All
+ *
+ * Each device sends count values to all other devices and receives count values
+ * from all other devices. Data to send to destination rank j is taken from
+ * sendbuff+j*count and data received from source rank i is placed at
+ * recvbuff+i*count.
+ */
+mcclResult_t  mcclAlltoAll(const void* sendbuff, void* recvbuff, size_t count,
+    mcclDataType_t datatype, mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclAlltoAll(const void* sendbuff, void* recvbuff, size_t count,
+    mcclDataType_t datatype, mcclComm_t comm, musaStream_t stream);
+mcclResult_t  mcclAllToAllv(const void* sendbuff, const size_t sendcounts[],
+    const size_t global_sdispls[], void* recvbuff, const size_t recvcounts[],
+    const size_t rdispls[], mcclDataType_t datatype, mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclAllToAllv(const void* sendbuff, const size_t sendcounts[],
+    const size_t global_sdispls[], void* recvbuff, const size_t recvcounts[],
+    const size_t rdispls[], mcclDataType_t datatype, mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Gather
+ *
+ * Each rank sends count elements from sendbuff to the root rank.
+ * On the root rank, data from rank i is placed at recvbuff + i*count.
+ * On non-root ranks, recvbuff is not used.
+ * root is the rank where data will be gathered.
+ *
+ * In-place operations will happen if sendbuff == recvbuff + root * count.
+ */
+mcclResult_t  mcclGather(const void* sendbuff, void* recvbuff, size_t count,
+    mcclDataType_t datatype, int root, mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclGather(const void* sendbuff, void* recvbuff, size_t count,
+    mcclDataType_t datatype, int root, mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Scatter
+ *
+ * On the root rank, count elements from sendbuff+i*count are sent to rank i.
+ * On non-root ranks, sendbuff is not used.
+ * Each rank receives count elements into recvbuff.
+ * root is the rank that will distribute the data.
+ *
+ * In-place operations will happen if recvbuff == sendbuff + root * count.
+ */
+mcclResult_t  mcclScatter(const void* sendbuff, void* recvbuff, size_t count,
+    mcclDataType_t datatype, int root, mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclScatter(const void* sendbuff, void* recvbuff, size_t count,
+    mcclDataType_t datatype, int root, mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Send
+ *
+ * Send data from sendbuff to rank peer.
+ *
+ * Rank peer needs to call mcclRecv with the same datatype and the same count from this
+ * rank.
+ *
+ * This operation is blocking for the GPU. If multiple mcclSend and mcclRecv operations
+ * need to progress concurrently to complete, they must be fused within a mcclGroupStart/
+ * mcclGroupEnd section.
+ */
+mcclResult_t  mcclSend(const void* sendbuff, size_t count, mcclDataType_t datatype, int peer,
+    mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclSend(const void* sendbuff, size_t count, mcclDataType_t datatype, int peer,
+    mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Receive
+ *
+ * Receive data from rank peer into recvbuff.
+ *
+ * Rank peer needs to call mcclSend with the same datatype and the same count to this
+ * rank.
+ *
+ * This operation is blocking for the GPU. If multiple mcclSend and mcclRecv operations
+ * need to progress concurrently to complete, they must be fused within a mcclGroupStart/
+ * mcclGroupEnd section.
+ */
+mcclResult_t pmcclRecv(void* recvbuff, size_t count, mcclDataType_t datatype, int peer,
+    mcclComm_t comm, musaStream_t stream);
+mcclResult_t  mcclRecv(void* recvbuff, size_t count, mcclDataType_t datatype, int peer,
+    mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Put Signal
+ *
+ * One-sided operation that writes local buffer data into a peer's registered
+ * symmetric memory window and then signals the peer.
+ */
+mcclResult_t mcclPutSignal(const void* localbuff, size_t count, mcclDataType_t datatype,
+    int peer, mcclWindow_t peerWin, size_t peerWinOffset,
+    int sigIdx, int ctx, unsigned int flags, mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclPutSignal(const void* localbuff, size_t count, mcclDataType_t datatype,
+    int peer, mcclWindow_t peerWin, size_t peerWinOffset,
+    int sigIdx, int ctx, unsigned int flags, mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Signal
+ *
+ * Sends a signal to the specified peer without transferring data.
+ */
+mcclResult_t mcclSignal(int peer, int sigIdx, int ctx, unsigned int flags,
+    mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclSignal(int peer, int sigIdx, int ctx, unsigned int flags,
+    mcclComm_t comm, musaStream_t stream);
+
+typedef struct {
+  int opCnt;
+  int peer;
+  int sigIdx;
+  int ctx;
+} mcclWaitSignalDesc_t;
+
+/*
+ * Wait Signal
+ *
+ * Waits until the described signal operations have arrived.
+ */
+mcclResult_t mcclWaitSignal(int nDesc, mcclWaitSignalDesc_t* signalDescs,
+    mcclComm_t comm, musaStream_t stream);
+mcclResult_t pmcclWaitSignal(int nDesc, mcclWaitSignalDesc_t* signalDescs,
+    mcclComm_t comm, musaStream_t stream);
+
+/*
+ * Group semantics
+ *
+ * When managing multiple GPUs from a single thread, and since MCCL collective
+ * calls may perform inter-CPU synchronization, we need to "group" calls for
+ * different ranks/devices into a single call.
+ *
+ * Grouping MCCL calls as being part of the same collective operation is done
+ * using mcclGroupStart and mcclGroupEnd. mcclGroupStart will enqueue all
+ * collective calls until the mcclGroupEnd call, which will wait for all calls
+ * to be complete. Note that for collective communication, mcclGroupEnd only
+ * guarantees that the operations are enqueued on the streams, not that
+ * the operation is effectively done.
+ *
+ * Both collective communication and mcclCommInitRank can be used in conjunction
+ * of mcclGroupStart/mcclGroupEnd, but not together.
+ *
+ * Group semantics also allow to fuse multiple operations on the same device
+ * to improve performance (for aggregated collective calls), or to permit
+ * concurrent progress of multiple send/receive operations.
+ */
+
+/*
+ * Group Start
+ *
+ * Start a group call. All calls to MCCL until mcclGroupEnd will be fused into
+ * a single MCCL operation. Nothing will be started on the MUSA stream until
+ * mcclGroupEnd.
+ */
+mcclResult_t  mcclGroupStart();
+mcclResult_t pmcclGroupStart();
+
+/*
+ * Group End
+ *
+ * End a group call. Start a fused MCCL operation consisting of all calls since
+ * mcclGroupStart. Operations on the MUSA stream depending on the MCCL operations
+ * need to be called after mcclGroupEnd.
+ */
+mcclResult_t  mcclGroupEnd();
+mcclResult_t pmcclGroupEnd();
+
+/*
+ * Group Simulate End
+ *
+ * Simulate a mcclGroupEnd() call and return MCCL's simulation info in a struct.
+ */
+mcclResult_t  mcclGroupSimulateEnd(mcclSimInfo_t* simInfo);
+mcclResult_t pmcclGroupSimulateEnd(mcclSimInfo_t* simInfo);
+
+/* Convenience function for CE/ACE collectives (sets CTAPolicy = MCCL_CTA_POLICY_ZERO internally) */
+mcclResult_t  mcclAceCommInitRank(mcclComm_t* comm, int nranks, mcclUniqueId commId, int rank);
+mcclResult_t pmcclAceCommInitRank(mcclComm_t* comm, int nranks, mcclUniqueId commId, int rank);
+
+#ifdef __cplusplus
+} // end extern "C"
+#endif
+
+#endif // end include guard

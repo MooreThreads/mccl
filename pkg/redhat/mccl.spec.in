@@ -1,0 +1,84 @@
+Name:           libmccl
+Version:        ${mccl:Major}.${mccl:Minor}.${mccl:Patch}${mccl:Suffix}
+Release:        ${pkg:Revision}+musa${musa:Major}.${musa:Minor}
+Summary:        Moore Threads Collective Communication Library (MCCL) Runtime
+
+Group:          Development/Libraries
+License:        Apache-2.0 AND BSD-3-Clause AND MIT AND (Apache-2.0 WITH LLVM-exception)
+URL:            http://developer.mthreads.com/mccl
+Source0:        mccl_${mccl:Major}.${mccl:Minor}.${mccl:Patch}${mccl:Suffix}-${pkg:Revision}+musa${musa:Major}.${musa:Minor}_${pkg:Arch}.txz
+Requires(pre,preun): /sbin/ldconfig
+
+%description
+MCCL (pronounced "Nickel") is a stand-alone library of standard collective
+communication routines for GPUs, implementing all-reduce, all-gather, reduce,
+broadcast, and reduce-scatter.
+It has been optimized to achieve high bandwidth on any platform using PCIe,
+MTLink, NVswitch, as well as networking using InfiniBand Verbs or TCP/IP
+sockets.
+
+%package devel
+Summary:        Moore Threads Collective Communication Library (MCCL) Runtime
+Group:          Development/Libraries
+Requires:       libmccl >= ${mccl:Major}.${mccl:Minor}.${mccl:Patch}
+%description devel
+MCCL development files
+
+%package static
+Summary:        Moore Threads Collective Communication Library (MCCL) Runtime
+Group:          Development/Libraries
+%description static
+MCCL static library
+
+%define debug_package %{nil}
+
+%prep
+%setup -n mccl_${mccl:Major}.${mccl:Minor}.${mccl:Patch}${mccl:Suffix}-${pkg:Revision}+musa${musa:Major}.${musa:Minor}_${pkg:Arch} -q
+
+%build
+
+%install
+rm -rf $RPM_BUILD_ROOT
+install -m 755 -d $RPM_BUILD_ROOT
+install -m 755 -d $RPM_BUILD_ROOT/%{_libdir}
+install -m 755 lib/libmccl.so.${mccl:Major}.${mccl:Minor}.${mccl:Patch} $RPM_BUILD_ROOT/%{_libdir}
+ln -s libmccl.so.${mccl:Major}.${mccl:Minor}.${mccl:Patch} $RPM_BUILD_ROOT/%{_libdir}/libmccl.so.${mccl:Major}
+
+# devel
+install -m 755 -d $RPM_BUILD_ROOT/%{_bindir}
+install -m 755 -d $RPM_BUILD_ROOT/%{_includedir}
+cp -a include/* $RPM_BUILD_ROOT/%{_includedir}/
+install -m 755 bin/mcclras $RPM_BUILD_ROOT/%{_bindir}
+ln -s libmccl.so.${mccl:Major} $RPM_BUILD_ROOT/%{_libdir}/libmccl.so
+
+# static
+install -m 644 lib/libmccl_static.a $RPM_BUILD_ROOT/%{_libdir}
+
+%post -p /sbin/ldconfig
+%postun -p /sbin/ldconfig
+
+%post devel -p /sbin/ldconfig
+%postun devel -p /sbin/ldconfig
+
+%clean
+rm -rf $RPM_BUILD_ROOT
+
+%files devel
+%doc LICENSE.txt ThirdPartyNotices.txt
+%defattr(-,root,root,-)
+%{_bindir}/mcclras
+%{_includedir}/*
+%{_libdir}/libmccl.so
+
+%files static
+%doc LICENSE.txt ThirdPartyNotices.txt
+%defattr(-,root,root,-)
+%{_libdir}/libmccl_static.a
+
+%files
+%doc LICENSE.txt ThirdPartyNotices.txt
+%defattr(-,root,root,-)
+%{_libdir}/libmccl.so.${mccl:Major}
+%{_libdir}/libmccl.so.${mccl:Major}.${mccl:Minor}.${mccl:Patch}
+
+%changelog

@@ -1,0 +1,12 @@
+# Copyright (c) 2025-2026 Moore Threads Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# Archive boundary: keep internal-only material out of public exports.
+release/          export-ignore
+.mthreads-ci.yml  export-ignore
+.sast.yml         export-ignore
+.gitmodules       export-ignore
+maint/            export-ignore
+.github/          export-ignore
+run-unittest.sh   export-ignore
+gen-cov.sh        export-ignore

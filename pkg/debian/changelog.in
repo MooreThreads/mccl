@@ -1,0 +1,5 @@
+mccl (${mccl:Major}.${mccl:Minor}.${mccl:Patch}${mccl:Suffix}-${pkg:Revision}+musa${musa:Major}.${musa:Minor}) trusty; urgency=medium
+
+  * Automatic Debian package from build
+
+ -- musatools <musatools@mthreads.com>  ${pkg:Timestamp}
