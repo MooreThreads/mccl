@@ -3361,9 +3361,30 @@ static mcclResult_t taskAppend(struct mcclComm* comm, struct mcclInfo* info) {
     MCCLCHECK(hostToDevRedOp(&opDev, info->op, info->datatype, comm));
 
     if (comm->nRanks == 1) {
+      const void* src = info->sendbuff;
+      void* dst = info->recvbuff;
+      size_t count = info->count;
+      if (info->coll == mcclFuncAlltoAllv) {
+        // AllToAllv uses a placeholder count. Resolve the self transfer in element units.
+        if (info->sendcounts == nullptr || info->recvcounts == nullptr ||
+            info->sendcounts[0] != info->recvcounts[0]) {
+          WARN("AllToAllv requires matching send and receive counts for a single rank");
+          return mcclInvalidArgument;
+        }
+        count = info->sendcounts[0];
+        if (count == 0) return mcclSuccess;
+        if (src == nullptr || dst == nullptr || info->global_sdispls == nullptr ||
+            info->rdispls == nullptr) {
+          WARN("AllToAllv requires buffers and displacements for a nonempty transfer");
+          return mcclInvalidArgument;
+        }
+        const size_t eltSize = mcclTypeSize(info->datatype);
+        src = static_cast<const char*>(src) + info->global_sdispls[0] * eltSize;
+        dst = static_cast<char*>(dst) + info->rdispls[0] * eltSize;
+      }
       if (info->collConfig.launchCompletionEvent)
         MUSACHECK(musaEventRecord(info->collConfig.launchCompletionEvent, info->stream));
-      MCCLCHECK(mcclLaunchOneRank(info->recvbuff, info->sendbuff, info->count, opDev, info->datatype, info->stream));
+      MCCLCHECK(mcclLaunchOneRank(dst, src, count, opDev, info->datatype, info->stream));
       return mcclSuccess;
     } else {
       struct mcclDevrWindow* sendWin;
