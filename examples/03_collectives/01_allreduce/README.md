@@ -52,6 +52,19 @@ make [MCCL_HOME=<path-to-mccl>] [MUSA_HOME=<path-to-musa>]
 MUSA_VISIBLE_DEVICES=0,1,2,3 ./allreduce
 ```
 
+### Check single-rank buffer slices
+
+```bash
+make test-slices MCCL_HOME=/path/to/mccl MUSA_HOME=/usr/local/musa
+```
+
+This optional check uses only the first visible device. A single-rank sum
+should copy the input unchanged. It checks the entire output, including the
+untouched prefix and suffix, for 1023, 1024 and 1025 int32 elements. Source
+offsets range from 0 to 4 elements and destination offsets from 0 to 1.
+A mismatch prints the first differing index for that case and causes a
+nonzero exit status after the remaining cases run.
+
 ## Code Walk-through
 
 ### Data Initialization

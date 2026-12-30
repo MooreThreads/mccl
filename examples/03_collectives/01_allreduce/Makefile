@@ -40,9 +40,16 @@ test: $(TARGET)
 	@echo "Running with all available GPUs"
 	./$(TARGET)
 
+# Small, single-device correctness check independent of the multi-GPU example.
+check_slices: check_slices.o
+	$(CXX) $(CXXBINFLAGS) $^ $(LIBRARIES) $(LDFLAGS) -o $@
+
+test-slices: check_slices
+	./check_slices
+
 # Clean build artifacts
 clean:
-	rm -f $(OBJECTS) $(TARGET)
+	rm -f $(OBJECTS) $(TARGET) check_slices.o check_slices
 
 # Install target
 install: $(TARGET)
@@ -57,8 +64,9 @@ help:
 	@echo "Targets:"
 	@echo "  all       - Build the example (default)"
 	@echo "  test      - Build and run test with all GPUs"
+	@echo "  test-slices  - Check out-of-place slices on the first visible GPU"
 	@echo "  clean     - Remove build artifacts"
 	@echo "  install   - Install to PREFIX/bin (default: /usr/local/bin)"
 	@echo "  help      - Show this help"
 
-.PHONY: all test clean install help
+.PHONY: all test test-slices clean install help
