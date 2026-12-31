@@ -671,6 +671,7 @@ static mcclResult_t fillInfo(struct mcclComm* comm, struct mcclPeerInfo* info, u
   info->comm = comm;
   info->musaCompCap = comm->minCompCap = comm->maxCompCap = comm->compCap;
   info->supportedGinType = static_cast<mcclGinType_t>(comm->sharedRes->ginState.ginType);
+  MCCLCHECK(mcclTopoCheckCrossNicSupport(&info->crossNicSupport));
 
   // MNMTL support
   {
@@ -1006,6 +1007,7 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
   int *topParentLocalRanks = NULL;
   int p2pLevel = -1;
   bool allRanksGinSupport = comm->sharedRes->ginState.ginType != MCCL_GIN_TYPE_NONE;
+  bool globalCrossNicSupport = true;
 
   timers[TIMER_INIT_ALLGATHER] = clockNano();
   // AllGather1 - begin
@@ -1025,6 +1027,7 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
     if (comm->peerInfo[i].hostHash != comm->peerInfo[rank].hostHash) nNodes++;
     if (!comm->peerInfo[i].muMemSupport) comm->muMemSupport = 0;
     allRanksGinSupport &= (comm->peerInfo[i].supportedGinType == comm->sharedRes->ginState.ginType);
+    globalCrossNicSupport &= comm->peerInfo[i].crossNicSupport;
     if ((i != rank) && (comm->peerInfo[i].hostHash == comm->peerInfo[rank].hostHash) && (comm->peerInfo[i].busId == comm->peerInfo[rank].busId)) {
       WARN("Duplicate GPU detected : rank %d and rank %d both on MUSA device %lx", rank, i, comm->peerInfo[rank].busId);
       ret = mcclInvalidUsage;
@@ -1330,8 +1333,8 @@ static mcclResult_t initTransportsRank(struct mcclComm* comm, struct mcclComm* p
 
   comm->globalGinSupport = MCCL_GIN_CONNECTION_NONE;
   if (allRanksGinSupport) {
-    bool globalCrossNicSupport = (comm->nNodes <= 1) || (ringGraph->crossNic != 0);
-    comm->globalGinSupport = globalCrossNicSupport ? MCCL_GIN_CONNECTION_FULL : MCCL_GIN_CONNECTION_RAIL;
+    comm->globalGinSupport =
+      (globalCrossNicSupport || comm->nNodes <= 1) ? MCCL_GIN_CONNECTION_FULL : MCCL_GIN_CONNECTION_RAIL;
   }
   INFO(MCCL_INIT, "globalGinSupport %d localGinType %d", comm->globalGinSupport, comm->sharedRes->ginState.ginType);
 

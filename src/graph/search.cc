@@ -1000,6 +1000,11 @@ float sm100SpeedArrayInter[] = { 96.0, 48.0, 45.1, 42.0, 40.0, 30.0, 24.0, 22.0,
 #define NSPEEDSINTRA_SM100 (sizeof(sm100SpeedArrayIntra)/sizeof(float))
 #define NSPEEDSINTER_SM100 (sizeof(sm100SpeedArrayInter)/sizeof(float))
 
+mcclResult_t mcclTopoCheckCrossNicSupport(bool* supported) {
+  *supported = (mcclParamCrossNic() != 0);
+  return mcclSuccess;
+}
+
 mcclResult_t mcclTopoCompute(mcclTopoSystem* system, struct mcclTopoGraph* graph) {
   int ngpus = system->nodes[GPU].count;
   int crossNic = (system->nodes[NET].count > 1) &&

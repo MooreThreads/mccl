@@ -30,6 +30,7 @@ mcclResult_t mcclTopoSortSystem(struct mcclTopoSystem* system);
 mcclResult_t mcclTopoPrint(struct mcclTopoSystem* system);
 
 mcclResult_t mcclTopoComputePaths(struct mcclTopoSystem* system, struct mcclComm* comm);
+mcclResult_t mcclTopoCheckCrossNicSupport(bool* supported);
 void mcclTopoFree(struct mcclTopoSystem* system);
 mcclResult_t mcclTopoTrimSystem(struct mcclTopoSystem* system, struct mcclComm* comm);
 mcclResult_t mcclTopoComputeP2pChannels(struct mcclComm* comm);

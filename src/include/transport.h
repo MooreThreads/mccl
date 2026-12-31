@@ -59,6 +59,7 @@ struct mcclPeerInfo {
   int muMemSupport;
   int version;
   mcclGinType_t supportedGinType;
+  bool crossNicSupport;
 };
 
 #define CONNECT_SIZE 512
