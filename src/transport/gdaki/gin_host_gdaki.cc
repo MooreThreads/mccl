@@ -473,13 +473,14 @@ static mcclResult_t gdakiCreateVerbsAh(struct gdaki_context *ctx, int ib_sl, int
   doca_error_t docaStatus = DOCA_SUCCESS;
 
   DOCACHECK(doca_verbs_ah_attr_create(ctx->ib_ctx, &ctx->ah));
-  DOCACHECK(doca_verbs_ah_attr_set_sl(ctx->ah, ib_sl));
-  DOCACHECK(doca_verbs_ah_attr_set_traffic_class(ctx->ah, ib_tc));
 
-  if (ctx->port_attr.link_layer == 1) {
+  if (ctx->port_attr.link_layer == IBV_LINK_LAYER_INFINIBAND) {
+    DOCACHECKGOTO(doca_verbs_ah_attr_set_sl(ctx->ah, ib_sl), docaStatus, status, destroy_verbs_ah);
     DOCACHECKGOTO(doca_verbs_ah_attr_set_addr_type(ctx->ah, DOCA_VERBS_ADDR_TYPE_IB_NO_GRH),
                   docaStatus, status, destroy_verbs_ah);
   } else {
+    DOCACHECKGOTO(doca_verbs_ah_attr_set_traffic_class(ctx->ah, ib_tc), docaStatus, status,
+                  destroy_verbs_ah);
     DOCACHECKGOTO(doca_verbs_ah_attr_set_addr_type(ctx->ah, DOCA_VERBS_ADDR_TYPE_IPv4),
                   docaStatus, status, destroy_verbs_ah);
   }
@@ -636,8 +637,7 @@ mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounte
   GdakiGlobalGPUBufferTable<uint64_t> *signals_table =
     new GdakiGlobalGPUBufferTable<uint64_t>(num_signals * ncontexts, nranks);
 
-  const int ib_sl = (mcclParamIbSl() != -1) ? mcclParamIbSl() :
-                    (trafficClass != MCCL_NET_TRAFFIC_CLASS_UNDEF) ? trafficClass : MCCL_IB_SL_DEFAULT;
+  int ib_sl = MCCL_IB_SL_DEFAULT;
   const int ib_tc = (mcclParamIbTc() != -1) ? mcclParamIbTc() :
                     (trafficClass != MCCL_NET_TRAFFIC_CLASS_UNDEF) ? trafficClass : MCCL_IB_TC_DEFAULT;
   int ib_gid_index = 0;
@@ -697,6 +697,10 @@ mcclResult_t mcclGinGdakiCreateContext(void *collComm, int nSignals, int nCounte
   gdaki_ctx->port_num = props.port;
   MCCLCHECKGOTO(wrap_ibv_query_port(gdaki_ctx->ib_ctx, gdaki_ctx->port_num, &gdaki_ctx->port_attr),
                 status, out);
+
+  ib_sl = (mcclParamIbSl() != -1) ? mcclParamIbSl() :
+          (gdaki_ctx->port_attr.link_layer == IBV_LINK_LAYER_INFINIBAND &&
+           trafficClass != MCCL_NET_TRAFFIC_CLASS_UNDEF) ? trafficClass : MCCL_IB_SL_DEFAULT;
 
   // Get the GID index
   MCCLCHECKGOTO(cComm->getGidIndex(gdaki_ctx->ib_ctx, gdaki_ctx->port_num, &gdaki_ctx->port_attr, &ib_gid_index), status, out);
